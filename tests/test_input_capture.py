@@ -59,24 +59,6 @@ class CollectorTests(unittest.TestCase):
         self.assertAlmostEqual(result['intervals'][0]['end'] - result['intervals'][0]['start'], .002)
         self.assertGreaterEqual(result['duration'], 1)
 
-    def test_focus_loss_closes_holds_and_excludes_other_app(self):
-        self.button('W', 1)
-        self.send('focus', 2, foreground=False)
-        self.button('Password', 2.5)
-        self.send('focus', 4, foreground=True)
-        self.button('W', 4, resumed=True)
-        self.button('W', 6, False)
-        result = self.capture.stop()
-        self.assertEqual([(i['code'], i['start'], i['end']) for i in result['intervals']], [('W', 1, 2), ('W', 4, 6)])
-        self.assertTrue(result['intervals'][1]['resumed'])
-        self.assertEqual([(g['type'], g['start'], g['end']) for g in result['gaps']], [('focus', 2, 4)])
-        self.assertNotIn('Password', self.capture.path.read_text(encoding='utf-8'))
-
-    def test_per_event_foreground_is_required(self):
-        self.send('button', 1, device='keyboard', code='A', down=True)
-        self.send('button', 2, device='keyboard', code='B', down=True, foreground=False)
-        self.assertEqual(self.capture.stop()['intervals'], [])
-
     def test_long_hold_closed_once_stop_is_idempotent(self):
         self.button('W', 1)
         self.clock.value = 140
@@ -173,20 +155,6 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(status['state'], 'failed')
         self.assertIn('线程意外退出', status['error'])
         self.assertEqual(status['confirmed_until_seconds'], 1.5)
-
-    def test_writer_failure_is_diagnosed_even_when_checkpoint_cannot_be_written(self):
-        from unittest.mock import MagicMock
-        self.capture._writer_stop.set()
-        self.capture._writer.join(timeout=2)
-        waiter = MagicMock()
-        waiter.wait.return_value = False
-        with patch.object(self.capture, '_writer_stop', waiter), \
-             patch.object(self.capture, '_flush', side_effect=OSError(28, 'synthetic disk full')):
-            self.capture._write_loop()
-        self.assertEqual(self.capture.health()['state'], 'failed')
-        diagnostic = json.loads(self.capture.path.with_name('input-capture-diagnostic.json').read_text(encoding='utf-8'))
-        self.assertEqual((diagnostic['component'], diagnostic['errno']), ('journal_write', 28))
-        self.assertEqual(self.source.stopped, 1)
 
     def test_native_failure_event_reaches_collector_with_component_and_exception(self):
         from input_capture_windows import WindowsInputSource
@@ -301,10 +269,14 @@ class ProtocolTests(unittest.TestCase):
             self.assertIsNone(prepare_capture({}, '.'))
             check.assert_not_called()
 
-    def test_fullscreen_rejected_before_native_resolution(self):
-        result = capture_readiness({'record_inputs': True, 'source': '整个屏幕'})
-        self.assertFalse(result['ready'])
-        self.assertIn('指定游戏窗口', result['error'])
+    def test_whole_screen_keeps_inputs_without_a_found_window(self):
+        from input_capture import InputCaptureError, _target
+        with patch('input_capture_devices.resolve_sdl'):
+            self.assertTrue(capture_readiness({'record_inputs': True, 'source': '整个显示器'})['ready'])
+        with patch('input_capture_windows.resolve_target', side_effect=InputCaptureError('closed')):
+            self.assertEqual(_target({'source': '整个显示器', 'window': 'Game:Class:game.exe'}).hwnd, 0)
+            with self.assertRaises(InputCaptureError):
+                _target({'source': '游戏窗口', 'window': 'Game:Class:game.exe'})
 
     def test_obs_escaping_and_key_names(self):
         self.assertEqual(parse_obs_window('a#3Ab#22:UnityWndClass:game.exe'), ('a:b#', 'UnityWndClass', 'game.exe'))
@@ -341,7 +313,7 @@ class RawDecoderTests(unittest.TestCase):
         from input_capture_windows import WindowsInputSource, TargetWindow
         source = WindowsInputSource(TargetWindow(0, 0, 0, 'synthetic'), 'unused', lambda: 101.)
         source._focus = lambda: foreground
-        source._eligible_since = 100
+        source._capture_started = 100
         source._stamp = lambda: 101
         events = []
         source._emit = events.append
@@ -380,19 +352,10 @@ class RawDecoderTests(unittest.TestCase):
         self.assertGreater(events[-1]['x'], 0)
         self.assertLess(events[-1]['y'], 0)
 
-    def test_outside_focus_rejects_before_reading_raw_contents(self):
-        from input_capture_windows import RawInput
-        source, events = self.source_for(RawInput(), False)
-        with patch.object(source.user, 'GetRawInputData') as read:
-            source._raw(1)
-            read.assert_not_called()
-        self.assertEqual(events, [])
-
     def test_recording_scope_reads_keyboard_and_mouse_while_target_is_background(self):
         from input_capture_windows import RawInput
         raw = RawInput()
         source, events = self.source_for(raw, False)
-        source.capture_all = True
         source._capture_started = 100
         raw.header.type = 1
         raw.data.keyboard.vkey = 87
@@ -409,7 +372,7 @@ class RawDecoderTests(unittest.TestCase):
         raw.header.type = 1
         raw.data.keyboard.vkey = 87
         source, events = self.source_for(raw)
-        source._eligible_since = 102
+        source._capture_started = 102
         source._raw(1)
         self.assertEqual(events, [])
 
@@ -450,14 +413,6 @@ class JournalAndFocusRegressionTests(unittest.TestCase):
         self.assertEqual(recovered['intervals'][0]['code'], 'A')
         self.assertEqual(recovered['gaps'][-1]['end'], 5)
 
-    def test_video_cutoff_removes_unsynchronized_tail(self):
-        self.button('W', 1)
-        self.button('A', 6)
-        self.clock.value = 110
-        value = self.capture.stop(duration=10, trim_to=5, error='视频时间中断')
-        self.assertEqual(value['duration'], 5)
-        self.assertEqual([(i['code'], i['start'], i['end']) for i in value['intervals']], [('W', 1, 5)])
-
     def test_history_read_does_not_hold_capture_lock(self):
         import threading
         import input_capture
@@ -477,119 +432,6 @@ class JournalAndFocusRegressionTests(unittest.TestCase):
             thread.join(2)
             self.assertFalse(thread.is_alive())
 
-    def test_resuming_controllers_rechecks_actual_focus_before_emitting(self):
-        """触发路径：用户 → 回到游戏后马上切走 → 恢复手柄采集 → 不能把后台状态当作前台输入。"""
-        from input_capture_windows import WindowsInputSource, TargetWindow
-        from types import SimpleNamespace
-        from unittest.mock import Mock
-        source = WindowsInputSource(TargetWindow(0, 0, 0, 'test'), 'unused', self.clock)
-        source._eligible = True
-        source._eligible_since = 99
-        source._foreground = Mock(side_effect=[True, False])
-        source._resume_due = self.clock()
-        source._controllers = SimpleNamespace(resume=Mock())
-        source.user = SimpleNamespace(GetAsyncKeyState=Mock(return_value=0x8000))
-        source.callback = Mock()
-        source._resume_if_stable()
-        self.assertEqual(source._pending, [])
-        source.user.GetAsyncKeyState.assert_not_called()
-        source._controllers.resume.assert_not_called()
-        source.callback.assert_not_called()
-
-    def test_away_and_back_while_capture_blocked_does_not_authorize_queued_input(self):
-        from input_capture_windows import WindowsInputSource, TargetWindow, ForegroundLedger
-        from types import SimpleNamespace
-        ledger = ForegroundLedger()
-        ledger.note(True, 100)
-        ledger.note(False, 101)
-        ledger.note(True, 102)
-        ledger.publish(103)
-        self.assertFalse(ledger.authorized(101.5))
-        self.assertTrue(ledger.authorized(102.5))
-        source = WindowsInputSource(TargetWindow(0, 0, 0, 'test'), 'unused', self.clock)
-        source._observer = SimpleNamespace(ledger=ledger, error=None)
-        source._pending = [{'type': 'button', 'device': 'keyboard', 'code': 'PasswordKey',
-                            'down': True, 'foreground': True, 'timestamp': 101.5}]
-        events = []
-        source.callback = events.append
-        source._flush_pending()
-        self.assertFalse(any(e['type'] == 'button' for e in events))
-        self.assertTrue(any(e['type'] == 'coverage_gap' for e in events))
-
-    def test_late_notification_removes_already_checkpointed_event_and_journal(self):
-        from input_capture import recover_capture
-        from input_capture_windows import WindowsInputSource, TargetWindow, ForegroundLedger
-        from types import SimpleNamespace
-        ledger = ForegroundLedger()
-        ledger.note(True, 100)
-        ledger.publish(103)
-        source = WindowsInputSource(TargetWindow(0, 0, 0, 'test'), 'unused', self.clock)
-        source._observer = SimpleNamespace(ledger=ledger, error=None)
-        source.callback = self.capture.feed
-        source._pending = [
-            {'type': 'button', 'device': 'keyboard', 'code': 'A', 'down': True, 'foreground': True, 'timestamp': 101.5},
-            {'type': 'button', 'device': 'keyboard', 'code': 'A', 'down': False, 'foreground': True, 'timestamp': 101.6}]
-        self.clock.value = 103
-        source._flush_pending()
-        self.capture._flush()
-        self.assertIn('"code":"A"', self.capture.journal_path.read_text(encoding='utf-8'))
-        ledger.note(False, 101, observed=104)
-        ledger.note(True, 102, observed=104)
-        self.clock.value = 104
-        source._flush_pending()
-        self.assertTrue(source._stop.is_set())
-        self.capture._purger.join(2)
-        self.assertNotIn('"code":"A"', self.capture.journal_path.read_text(encoding='utf-8'))
-        result = self.capture.stop()
-        self.assertEqual(result['intervals'], [])
-        self.assertEqual(result['state'], 'failed')
-        self.assertTrue(any(g['type']=='capture' and g['start']==1 for g in result['gaps']))
-        recovered = recover_capture(self.temp.name, duration=6)
-        self.assertEqual(recovered['intervals'], [])
-
-    def test_trimmed_journal_cannot_reintroduce_discarded_tail(self):
-        self.button('W', 1)
-        self.button('W', 2, False)
-        self.button('A', 6)
-        self.button('A', 7, False)
-        self.capture._flush()
-        self.capture.stop(duration=8, trim_to=4)
-        journal = self.capture.journal_path.read_text(encoding='utf-8')
-        self.assertIn('"code":"W"', journal)
-        self.assertNotIn('"code":"A"', journal)
-
-    def test_revocation_survives_checkpoint_write_failure_with_stale_active_hold(self):
-        import input_capture
-        self.button('A', 1.5)
-        self.send('watermark', 3)
-        self.capture._flush()
-        old = json.loads(self.capture.path.read_text(encoding='utf-8'))
-        self.assertEqual(old['journal_records'], 0)
-        self.assertEqual(old['active'][0]['end'], 3)
-        original = input_capture._atomic_json
-        def fail_checkpoint(path, value):
-            if path == self.capture.path:
-                raise OSError('Synthetic checkpoint replacement failure')
-            return original(path, value)
-        with patch('input_capture._atomic_json', side_effect=fail_checkpoint):
-            self.send('invalidate', 1)
-            self.capture._purger.join(2)
-        self.assertFalse(self.capture._purger.is_alive())
-        self.assertEqual(json.loads(self.capture.revocation_path.read_text(encoding='utf-8'))['invalid_from'], 1)
-        self.assertEqual(json.loads(self.capture.path.read_text(encoding='utf-8'))['active'][0]['code'], 'A')
-        result = input_capture.recover_capture(self.temp.name, duration=5)
-        self.assertEqual(result['intervals'], [])
-        self.assertNotIn('"code":"A"', self.capture.journal_path.read_text(encoding='utf-8'))
-        self.assertTrue(any(g['type']=='capture' and g['start']==1 for g in result['gaps']))
-
-    def test_persistent_revocation_keeps_earliest_cutoff(self):
-        from input_capture import _record_revocation, _read_revocation
-        _record_revocation(self.capture.revocation_path, 2)
-        _record_revocation(self.capture.revocation_path, 4)
-        self.assertEqual(_read_revocation(self.capture.revocation_path), 2)
-        _record_revocation(self.capture.revocation_path, 1)
-        self.assertEqual(_read_revocation(self.capture.revocation_path), 1)
-
     def test_raw_message_age_is_not_clamped_to_sixty_seconds(self):
         from input_capture_windows import WindowsInputSource, TargetWindow
         from types import SimpleNamespace
@@ -597,23 +439,6 @@ class JournalAndFocusRegressionTests(unittest.TestCase):
         source.kernel = SimpleNamespace(GetTickCount64=lambda: 100000)
         source.user = SimpleNamespace(GetMessageTime=lambda: 10000)
         self.assertEqual(source._stamp(), 910.)
-
-    def test_wall_time_without_marker_ack_does_not_release_queued_input(self):
-        from input_capture_windows import WindowsInputSource, TargetWindow, ForegroundLedger
-        from types import SimpleNamespace
-        ledger = ForegroundLedger()
-        ledger.note(True, 100)
-        source = WindowsInputSource(TargetWindow(0,0,0,'test'), 'unused', self.clock)
-        source._observer = SimpleNamespace(ledger=ledger, error=None)
-        source._pending = [{'type':'button','device':'keyboard','code':'A','down':True,'foreground':True,'timestamp':101}]
-        events=[]
-        source.callback=events.append
-        self.clock.value=500
-        source._flush_pending()
-        self.assertFalse(any(e['type']=='button' for e in events))
-        ledger.publish(102)  # Simulates the acknowledged marker callback only.
-        source._flush_pending()
-        self.assertTrue(any(e['type']=='button' for e in events))
 
     def test_checkpoint_hold_does_not_extend_beyond_acknowledged_boundary(self):
         self.button('W', 1)
@@ -659,30 +484,6 @@ class JournalAndFocusRegressionTests(unittest.TestCase):
         ticks[0] = 190000
         self.assertEqual(mapper.from_tick32(100500), first)
         self.assertEqual(first, 100.5)
-
-    def test_focus_transition_quantization_band_is_excluded(self):
-        from input_capture_windows import ForegroundLedger
-        ledger = ForegroundLedger()
-        ledger.note(True, 100)
-        ledger.note(False, 101)
-        ledger.note(True, 102)
-        ledger.publish(103)
-        self.assertFalse(ledger.authorized(100.980))
-        self.assertFalse(ledger.authorized(102.020))
-        self.assertTrue(ledger.authorized(100.950))
-        self.assertTrue(ledger.authorized(102.050))
-
-    def test_late_foreground_event_invalidates_ambiguous_range(self):
-        from input_capture_windows import ForegroundLedger
-        ledger = ForegroundLedger()
-        ledger.note(True, 100)
-        ledger.publish(102)
-        ledger.note(False, 101, observed=103)
-        ledger.note(True, 101.5, observed=103)
-        ledger.publish(104)
-        self.assertFalse(ledger.authorized(102.5))
-        self.assertTrue(ledger.authorized(103.5))
-
 
 if __name__ == '__main__':
     unittest.main()

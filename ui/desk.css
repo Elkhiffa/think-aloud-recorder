@@ -83,6 +83,10 @@ button:disabled{cursor:default;opacity:.5}
 #kindMenu{min-width:200px}
 #kindMenu .kn{flex:1}
 #kindMenu b{font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums}
+.tb-locate{align-self:center;margin-right:var(--s2);line-height:1.65;app-region:no-drag}
+#locateMenu{min-width:300px;z-index:30}
+#locateInput{height:32px;margin:var(--s1);padding:0 var(--s3);border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--ink);font:inherit;outline:none}
+#locateInput:focus{outline:2px solid var(--ink)}
 .km-sep{margin:var(--s1) var(--s3) 0;padding:var(--s2) 0 var(--s1);border-top:1px solid var(--rule);font-size:var(--t1);color:var(--faint)}
 
 /* 表格：日期 · 场次 · 开始 · 时长 · 问题（数字 + 四类比例条）· 状态 */
@@ -125,6 +129,12 @@ button:disabled{cursor:default;opacity:.5}
 .d-accept{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s3);margin-top:var(--s1);font-size:var(--t1);color:var(--muted)}
 .d-accept label{display:inline-flex;align-items:center;gap:var(--s1);cursor:pointer}
 .d-accept input[type=checkbox]{margin:0;accent-color:var(--ink)}
+.d-fronts{margin-top:var(--s1);font-size:var(--t1);color:var(--muted)}
+.d-fronts summary{cursor:pointer}
+.d-fronts label{display:flex;align-items:center;gap:var(--s2);margin-top:var(--s1);cursor:pointer}
+.d-fronts input{margin:0;accent-color:var(--ink);flex:none}
+.d-fronts .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+.d-fronts .t{flex:none;font-variant-numeric:tabular-nums}
 #acceptTarget{flex:1;min-width:160px;max-width:280px;height:28px;padding:0 var(--s2);border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--ink);font:inherit}
 #acceptTarget:focus{outline:2px solid var(--ink)}
 .d-note{margin-top:var(--s2);font-size:var(--t1);color:var(--muted)}

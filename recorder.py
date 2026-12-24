@@ -1,7 +1,7 @@
 """Local recording engine. Every session is durable before the first OBS request."""
 from pathlib import Path
 from datetime import datetime
-import json, os, re, shutil, subprocess, time, uuid, zipfile, hashlib, math
+import json, os, re, shutil, subprocess, time, uuid, zipfile, hashlib, math, base64
 import av
 from media_runtime import resolve_ffmpeg
 import obsws_python as obs
@@ -375,7 +375,9 @@ def _stock_obs_environment(root, owned):
             'rtmp-services/services.json','win-capture/meta.json','win-capture/package.json','win-capture/compatibility.json'}
         directory=settings/'plugin_config'
         for path in directory.rglob('*'):
-            if path.is_file() and path.relative_to(directory).as_posix() not in allowed:return False
+            name=path.relative_to(directory).as_posix()
+            # OBS itself caches streaming-service lists here (twitch_ingests.json and the like) once it has been online.
+            if path.is_file() and name not in allowed and not name.startswith('rtmp-services/'):return False
         for path in (settings/'basic/scenes').glob('*.json'):
             if path.stat().st_size>4*1024*1024 or read(path).get('modules',{}).get('scripts-tool',[]):return False
         return True
@@ -561,6 +563,7 @@ def resolve_window_selection(requested, items):
         return result
     same_exe = []
     same_title = []
+    same_class = []
     for item in candidates:
         identity = parsed(item['itemValue'])
         if identity is None or identity[2].casefold() != target[2].casefold():
@@ -568,8 +571,14 @@ def resolve_window_selection(requested, items):
         same_exe.append(item)
         if identity[0] == target[0]:
             same_title.append(item)
+        if identity[1] == target[1]:
+            same_class.append(item)
     if same_title:
         return selected(same_title, 'exe_title')
+    # A title that carries a running clock never matches twice; the class
+    # still tells the game window from a console of the same executable.
+    if same_class:
+        return selected(same_class, 'exe_class')
     if same_exe:
         return selected(same_exe, 'exe_unique')
     return result
@@ -655,7 +664,7 @@ def configure_scene(r,c,test_file=None,mark=None):
                 resolved=selection['resolved']
                 r.set_input_settings(name,{'window':resolved},True)
                 current=resolve_window_selection(resolved,r.get_input_properties_list_property_items(name,prop).property_items)
-                if current['status']!='matched' or current['matched_by']!='exact':
+                if current['status']!='matched' or current['matched_by'] not in ('exact','exe_class'):
                     raise RuntimeError('游戏窗口在准备期间发生变化或出现重名窗口，请重新开始录制。')
                 # Session.start owns this copy. Its history and strict native
                 # input binding must consume exactly the value sent to OBS.
@@ -752,13 +761,48 @@ class _InputClockEvents:
         self._client.disconnect()
 
 
+class PictureWatch:
+    """What can be said about the recorded picture while it is being recorded.
+
+    Two things a recording goes wrong with and nobody notices until review:
+    the engine losing frames while the game stalls, and a capture that shows
+    nothing. Both are read from OBS; nothing of the picture is kept.
+    """
+    LOST=.1   # a tenth of the frames since the last look: half a second in five
+    DARK=15   # a loading screen is black for a few seconds; a dead capture stays black
+    def __init__(self,clock=time.monotonic):
+        self._clock=clock
+        self._frames=None
+        self._dark_since=None
+    def observe(self,client):
+        found=[]
+        stats=client.send('GetStats')
+        frames=(stats.output_skipped_frames+stats.render_skipped_frames,stats.output_total_frames)
+        previous,self._frames=self._frames,frames
+        if previous is not None and frames[1]>previous[1] and (frames[0]-previous[0])/(frames[1]-previous[1])>self.LOST:
+            found.append('画面正在丢帧')
+        scene=client.send('GetCurrentProgramScene')
+        name=getattr(scene,'scene_name',None) or getattr(scene,'current_program_scene_name',None)
+        shot=client.send('GetSourceScreenshot',{'sourceName':name,'imageFormat':'bmp','imageWidth':32,'imageHeight':18})
+        raw=base64.b64decode(shot.image_data.split(',',1)[1])
+        pixels=raw[int.from_bytes(raw[10:14],'little'):]
+        now=self._clock()
+        if pixels and max(pixels)<16:
+            if self._dark_since is None:self._dark_since=now
+            if now-self._dark_since>=self.DARK:found.append('画面持续全黑')
+        else:self._dark_since=None
+        return found
+
+
 class Session:
     def __init__(self,path):
         self.path=Path(path);self.meta=read(self.path/'session.json')
         self._input_capture=None
         self._video_seconds=0.0
         self._input_clock_anchor=None
-        self._input_clock_trusted=None
+        self._input_clock_samples=[]
+        self.input_notices=[]
+        self.picture=PictureWatch()
         self._input_clock_events=None
         self._input_stop_boundary=None
         self._input_clock_continuous=False
@@ -796,27 +840,29 @@ class Session:
             except (ValueError,TypeError):pass
         raise RuntimeError('OBS 尚未返回录像时间，无法同步操作记录。')
     def await_input_clock(self,client,status,before,after):
-        """Confirm an advancing output clock before creating any input listener.
+        """Find the moment the video time and the system clock are paired at.
 
         OBS acknowledges output_active before its encoder emits frames. A zero
-        duration at that point cannot anchor wall time to video time. Require
-        three positive samples, two increments and a short stable span instead;
-        the collector will mark all video before listener readiness as a gap.
-        This bounded startup check never weakens ongoing pause/drift detection.
+        duration at that point is a poor anchor, so look for three positive
+        samples, two increments and a short stable span; the collector marks
+        all video before listener readiness as a gap. A machine busy loading
+        the game may not give that within the wait: the latest answer that
+        carried a video time is used then, and the pairing kept beside the
+        inputs lines the two up after the recording.
         """
         deadline=after+5
-        candidate=previous=None
+        candidate=previous=fallback=None
         increments=0
         for _ in range(51):
             if not getattr(status,'output_active',False):
                 raise RuntimeError('OBS 已停止输出，未启动操作采集。')
-            if getattr(status,'output_paused',False) is True:
-                raise RuntimeError('OBS 启动时已暂停，未启动操作采集。')
             try:seconds=self.output_seconds(status)
             except RuntimeError:seconds=None
             midpoint=(before+after)/2
             uncertainty=max(0,(after-before)/2)
-            if seconds is not None:self._video_seconds=seconds
+            if seconds is not None:
+                self._video_seconds=seconds
+                fallback=(status,before,after)
             if seconds is None or seconds<=0 or uncertainty>.1:
                 candidate=previous=None
                 increments=0
@@ -839,69 +885,50 @@ class Session:
             before=time.perf_counter()
             status=client.get_record_status()
             after=time.perf_counter()
-        raise RuntimeError('OBS 录像时间尚未稳定递增，未启动操作采集；录像仍会保留。')
+        if fallback is not None:return fallback
+        raise RuntimeError('OBS 尚未返回录像时间，未启动操作采集；录像仍会保留。')
     def observe_input_clock(self,status,before,after):
-        """Fail closed on a paused/discontinuous OBS clock; never retime facts.
+        """Keep how the video time ran against the system clock; inputs go on.
 
-        Request midpoint estimates carry half-roundtrip uncertainty. Every sample
-        is compared to the initial anchor, so small persistent drift cannot hide
-        by being accepted one short interval at a time.
+        A game that stalls makes OBS drop frames, and the duration it reports
+        falls behind for a while. Inputs are timed by the system clock alone,
+        so they are kept in full; each sample here is written beside them
+        (system seconds since the first sample, video seconds as reported),
+        to line the two up after the recording.
         """
         if self._input_capture is None:return False
-        midpoint=(before+after)/2
-        uncertainty=max(0,(after-before)/2)
         try:seconds=self.output_seconds(status)
-        except RuntimeError:
-            cutoff=(self._input_clock_trusted or (0,0,0))[1]
-            self.finish_inputs(cutoff,interrupted=True,trim_to=cutoff,error='录像时钟暂不可确认，操作采集已停止。')
-            return False
-        self._video_seconds=seconds
+        except RuntimeError:seconds=None
+        if seconds is not None:self._video_seconds=seconds
         health=getattr(self._input_capture,'health',None)
         capture_state=health() if callable(health) else None
+        self.input_notices=list(capture_state.get('notices') or []) if isinstance(capture_state,dict) else []
         if isinstance(capture_state,dict) and capture_state.get('state')=='failed':
-            self.finish_inputs(seconds,error=capture_state.get('error') or '操作采集已中断，录像仍在继续。')
+            self.finish_inputs(self._video_seconds,error=capture_state.get('error') or '操作采集已中断，录像仍在继续。')
             return False
-        if getattr(status,'output_paused',False) is True:
-            self.finish_inputs(seconds,interrupted=True,trim_to=seconds,error='OBS 已暂停录像，操作采集已停止；恢复录像后不补写未知操作。')
-            self.update(warning='OBS 暂停导致操作采集中断，后续录像区间将标记为缺口。')
-            return False
+        if seconds is None:return True
+        midpoint=(before+after)/2
+        uncertainty=max(0,(after-before)/2)
         sample=(midpoint,seconds,uncertainty)
         anchor=self._input_clock_anchor
         if anchor is None:
-            self._input_clock_anchor=self._input_clock_trusted=sample
+            anchor=self._input_clock_anchor=sample
             self._input_clock_continuous=True
-            return True
-        expected=anchor[1]+midpoint-anchor[0]
-        tolerance=.25+anchor[2]+uncertainty
-        if abs(seconds-expected)>tolerance:
-            cutoff=self._input_clock_trusted[1]
-            self.finish_inputs(max(cutoff,seconds),interrupted=True,trim_to=cutoff,error='录像时钟与操作时钟不连续，已保留上次可信校准前的操作；后续区间不能恢复。')
-            self.update(warning='检测到暂停或录像时钟变化，操作采集已停止并标记数据缺口。')
-            return False
-        # Slow replies may confirm continuity but are not better trim points.
-        if uncertainty<=.5:
-            self._input_clock_trusted=sample
-            self.update(input_clock={**self.meta.get('input_clock',{}),'last_verified_seconds':seconds})
+        self._input_clock_samples.append([round(midpoint-anchor[0],6),round(seconds,6),round(uncertainty,6)])
+        try:write(self.path/'input-clock.json',dict(version=1,basis='OBS output_duration',columns=['system_seconds','video_seconds','uncertainty_seconds'],samples=self._input_clock_samples))
+        except OSError:pass
         return True
-    def finish_inputs(self,duration=None,*,interrupted=False,error=None,trim_to=None):
-        if interrupted or error or trim_to is not None:
+    def finish_inputs(self,duration=None,*,interrupted=False,error=None):
+        if interrupted or error:
             self._input_clock_continuous=False
             self.close_input_clock_events()
         capture=self._input_capture
         self._input_capture=None
         if capture is not None:
             try:
-                if interrupted and trim_to is None and self._input_clock_trusted is not None:
-                    trim_to=self._input_clock_trusted[1]
-                options={'duration':duration,'interrupted':interrupted,'error':error}
-                if trim_to is not None:options['trim_to']=trim_to
-                result=capture.stop(**options)
-                if result.get('version')==1 and trim_to is not None:
-                    endpoint=max(float(result.get('duration',0)),float(duration or 0))
-                    if endpoint>result['duration']:
-                        result.setdefault('gaps',[]).append(dict(start=result['duration'],end=endpoint,type='capture',reason=error or '操作时钟无法继续确认'))
-                        result['duration']=endpoint
-                        write(self.path/'input-events.json',result)
+                # Inputs are timed by the system clock: whatever was collected up to now stays,
+                # also when the recording or the engine connection ended badly.
+                result=capture.stop(duration=duration,interrupted=interrupted,error=error)
                 self.update(input_state=result.get('state','failed'), input_error=result.get('error'))
             except Exception:
                 self.update(input_state='failed',input_error='操作记录未能完整保存，原始录像不受影响。')
@@ -911,13 +938,9 @@ class Session:
             path=self.path/'input-events.json'
             try:
                 data=read(path) if path.is_file() else {'state':'recording'}
-                was_recording=self.meta.get('state') in ('录制中','启动中','保存中') or self.meta.get('recording_uncertain')
-                if data.get('state') in ('recording','prepared') or (interrupted and was_recording and data.get('state') == 'complete'):
-                    verified=self.meta.get('input_clock',{}).get('last_verified_seconds')
-                    if trim_to is None and type(verified) in (int,float) and math.isfinite(verified) and verified>=0:
-                        trim_to=verified
+                if data.get('state') in ('recording','prepared'):
                     from input_capture import recover_capture
-                    recover_capture(self.path,duration,error=error or '操作采集已中断；未记录的区间不能恢复。',trim_to=trim_to)
+                    recover_capture(self.path,duration,error=error or '操作采集已中断；未记录的区间不能恢复。')
                     self.update(input_state='interrupted')
             except Exception:
                 self.update(input_state='failed',input_error='操作记录文件无法恢复，原始录像不受影响。')
@@ -943,7 +966,7 @@ class Session:
                 or self.meta.get('input_alignment')):return
         try:
             data=read(self.path/'input-events.json')
-            if data.get('state')!='complete' or (self.path/'input-events.revocation.json').exists():return
+            if data.get('state')!='complete':return
             endpoint,frame=video_clock_endpoint(video)
             before,after=boundary
             # Include the event delivery window, clock-query midpoint error,
@@ -979,7 +1002,7 @@ class Session:
             ident=datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:6]
             game=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',c['game']).strip(' .')[:60] or '自由探索'
             folder=vault/'场次'/f'{ident} {game}';folder.mkdir(parents=True)
-            write(folder/'session.json',dict(id=ident,game=c['game'],created=datetime.now().astimezone().isoformat(),state='待开始',settings=session_settings(c),test=bool(test_file),audio_layout={'track1':'游戏与口述混音，仅回放','track2':'独立口述，唯一转写输入','ffmpeg_map':'0:a:1'}))
+            write(folder/'session.json',dict(id=ident,game=c['game'],created=datetime.now().astimezone().isoformat(),state='待开始',settings=session_settings(c),test=bool(test_file),**({'acceptance':True,'acceptance_target':c.get('playtest_target','')} if c.get('playtest_of') else {}),audio_layout={'track1':'游戏与口述混音，仅回放','track2':'独立口述，唯一转写输入','ffmpeg_map':'0:a:1'}))
             s=cls(folder);s.update(state='启动中')
             if isinstance(video_geometry,dict):s.update(video_geometry=video_geometry)
             try:
@@ -1013,7 +1036,7 @@ class Session:
                             return s
                         s._input_capture.start(origin=(before+after)/2,video_offset=s._video_seconds)
                         _mark(mark,'input_listeners')
-                        s.update(input_state='recording',input_clock={'basis':'OBS output_duration','initial_seconds':s._video_seconds,'last_verified_seconds':s._video_seconds,'uncertainty_seconds':(after-before)/2})
+                        s.update(input_state='recording',input_clock={'basis':'OBS output_duration','initial_seconds':s._video_seconds,'uncertainty_seconds':(after-before)/2})
                     except Exception:
                         s.finish_inputs(s._video_seconds,error='操作采集启动失败或无法取得录像时钟；录像仍在继续。')
                         s.update(warning='操作采集未能启动，录像仍在继续。')
@@ -1114,6 +1137,12 @@ class Session:
         if inputs.is_file() and self._input_capture is None:
             try:
                 data=read(inputs)
+                if data.get('journal'):
+                    # Path 2: the last write at the end of recording never landed (file held by
+                    # another program); the rows are in the log beside it.
+                    from input_capture import recover_capture
+                    data=recover_capture(p)
+                    self.update(input_state='interrupted')
                 observed=float(data.get('duration',0))
                 measured=self.meta.get('input_alignment') or {}
                 offset=measured.get('offset_seconds',0) if measured.get('method')=='final_video_stop_boundary_v1' else 0
@@ -1268,7 +1297,7 @@ class Session:
                         # leases and machine-local readiness are not portable.
                         continue
                     if src.parent==folder and src.name.startswith('input-events.') and src.name!='input-events.json':
-                        # Recovery journals and revocation fences are local-only.
+                        # Recovery journals are local-only.
                         continue
                     rel=Path('场次')/folder.name/src.relative_to(folder)
                     if src.name == '独立回看.html' and src.parent == folder:

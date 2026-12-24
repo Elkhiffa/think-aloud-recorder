@@ -35,11 +35,18 @@ class WindowSelectionTests(unittest.TestCase):
             window(current), window('Game:OldClass:different.exe')])
         self.assertEqual((result['resolved'], result['matched_by']), (current, 'exe_unique'))
 
-    def test_same_class_alone_does_not_break_executable_ambiguity(self):
+    def test_changed_title_matches_the_one_window_of_the_same_class(self):
+        current = 'Game [time 16#3A30#3A55]:OldClass:game.exe'
         result = recorder.resolve_window_selection(self.saved, [
-            window('Chapter 1:OldClass:game.exe'), window('Chapter 2:NewClass:game.exe')])
+            window(current), window('Game [time 16#3A30#3A55] - Console:ConsoleWindowClass:game.exe')])
         self.assertEqual((result['status'], result['resolved'], result['matched_by']),
-                         ('ambiguous', '', 'exe_unique'))
+                         ('matched', current, 'exe_class'))
+
+    def test_changed_title_with_two_windows_of_the_same_class_is_ambiguous(self):
+        result = recorder.resolve_window_selection(self.saved, [
+            window('Chapter 1:OldClass:game.exe'), window('Chapter 2:OldClass:game.exe')])
+        self.assertEqual((result['status'], result['resolved'], result['matched_by']),
+                         ('ambiguous', '', 'exe_class'))
 
     def test_duplicate_exact_rows_are_ambiguous_and_not_deduplicated(self):
         result = recorder.resolve_window_selection(self.saved, [
@@ -254,7 +261,8 @@ class WindowSceneTests(unittest.TestCase):
             with patch.object(recorder, 'client', return_value=client), \
                  patch.object(recorder, 'ensure_idle'), patch.object(recorder.time, 'sleep'), \
                  patch.object(recorder.shutil, 'disk_usage', return_value=SimpleNamespace(free=10*1024**3)), \
-                 patch('input_capture_windows.resolve_target', return_value=object()) as target, \
+                 patch('input_capture_windows.resolve_target',
+                       return_value=SimpleNamespace(hwnd=1, pid=2, window_class='Synthetic')) as target, \
                  patch('input_capture_devices.resolve_sdl', return_value='synthetic-sdl'), \
                  patch('input_capture.InputRecorder', return_value=None):
                 session = recorder.Session.start(cfg)

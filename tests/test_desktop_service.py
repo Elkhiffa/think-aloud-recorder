@@ -387,6 +387,18 @@ class DesktopServiceTests(unittest.TestCase):
         self.assertEqual(after['detail'], activity['detail'])
         client.stop_record.assert_not_called()
 
+    def test_one_missed_answer_from_the_engine_keeps_input_recording(self):
+        session = self.session(test=False, input_state='recording',
+            settings={**self.config, 'record_inputs': True}, input_clock={'initial_seconds': .3})
+        session._input_capture = capture = MagicMock()
+        self.service._active = session
+        with patch.object(bridge.recorder, 'client', side_effect=TimeoutError('synthetic busy machine')):
+            self.service._inspect_recording()
+        self.assertIs(session._input_capture, capture)
+        capture.stop.assert_not_called()
+        self.assertEqual(session.meta['input_state'], 'recording')
+        self.assertEqual(self.service.get_state()['data']['activity']['status'], '录制连接中断')
+
     def test_input_interruption_does_not_revert_to_all_clear_on_health_check(self):
         session = self.session(test=False, input_state='interrupted',
             settings={**self.config, 'record_inputs': True}, input_clock={'initial_seconds': .3},
@@ -909,6 +921,9 @@ class DesktopServiceTests(unittest.TestCase):
         # Path 1: a desk row passes which tab and event to open.
         self.assertTrue(self.service.review_at(session.meta['id'], 12.5, dict(tab='events', event='e1'))['ok'])
         self.assertEqual(review.call_args.args[2], dict(tab='events', event='e1'))
+        # Path 1: a 定位 code asks for the one reused review window.
+        self.assertTrue(self.service.review_at(session.meta['id'], 40, locate=True)['ok'])
+        self.assertEqual(review.call_args.kwargs, {'locate': True})
         self.assertEqual(self.service._review_opening, 0)
 
     def test_pending_review_and_rename_are_independent_of_background_processing(self):
@@ -926,12 +941,12 @@ class DesktopServiceTests(unittest.TestCase):
         self.assertEqual(state['session_name'], '自定义场次')
         self.assertEqual(self.service._cfg['game'], self.config['game'])
 
-    def test_record_inputs_requires_boolean_and_window_source(self):
-        for payload in ({'record_inputs': 'true'}, {'record_inputs': 1},
-                        {'record_inputs': True, 'source': '整个显示器'}):
+    def test_record_inputs_requires_boolean_whichever_range_is_recorded(self):
+        for payload in ({'record_inputs': 'true'}, {'record_inputs': 1}):
             self.assertFalse(self.service.save_settings(payload)['ok'])
-        validated = self.service._validated_settings({'record_inputs': True, 'source': '游戏窗口'})
-        self.assertTrue(validated['record_inputs'])
+        for source in ('游戏窗口', '整个显示器'):
+            validated = self.service._validated_settings({'record_inputs': True, 'source': source})
+            self.assertTrue(validated['record_inputs'])
 
     def test_legacy_preset_never_inherits_another_presets_input_opt_in(self):
         first=self.service._cfg['active_preset_id']
@@ -947,7 +962,7 @@ class DesktopServiceTests(unittest.TestCase):
         self.assertIs(self.service._cfg['presets']['old']['record_inputs'],False)
         self.assertIs(self.service.get_state()['data']['config']['record_inputs'],False)
 
-    def test_loading_legacy_and_monitor_presets_defaults_input_recording_off(self):
+    def test_loading_a_preset_keeps_only_its_own_input_recording_choice(self):
         for source,value in [('游戏窗口',None),('整个显示器',True)]:
             cfg=self.service._cfg
             cfg['record_inputs']=True
@@ -958,8 +973,8 @@ class DesktopServiceTests(unittest.TestCase):
             cfg['presets']['legacy-input']=selected
             cfg['active_preset_id']='legacy-input'
             self.service._initialize_presets()
-            self.assertIs(cfg['record_inputs'],False)
-            self.assertIs(cfg['presets']['legacy-input']['record_inputs'],False)
+            self.assertIs(cfg['record_inputs'],value is True)
+            self.assertIs(cfg['presets']['legacy-input']['record_inputs'],value is True)
 
     def test_new_preset_without_input_field_does_not_inherit_current_opt_in(self):
         self.service._cfg['record_inputs']=True
@@ -1908,6 +1923,22 @@ class DesktopServiceTests(unittest.TestCase):
             self.wait()
             start.assert_not_called()
             capture.assert_not_called()
+
+    def test_whole_screen_recording_says_before_the_run_that_the_game_window_is_not_open(self):
+        """Path 1: the test client was closed or restarted; recording still starts, and says what it cannot tell."""
+        from input_capture import InputCaptureError
+        self.service._cfg.update(source='整个显示器', monitor=self.devices['monitor'][0]['itemValue'],
+                                 window='Game:Class:game.exe', record_inputs=True)
+        with patch('input_capture.capture_readiness', return_value={'ready': True}):
+            with patch('input_capture_windows.resolve_target', side_effect=InputCaptureError('closed')):
+                state = self.readiness()
+            self.assertTrue(state['ready'])
+            self.assertEqual([x['code'] for x in state['notices']], ['GAME_WINDOW_MISSING'])
+            self.assertIn('未打开', state['notices'][0]['message'])
+            with patch('input_capture_windows.resolve_target'):
+                self.assertEqual(self.readiness()['notices'], [])
+            self.service._cfg.update(window='')
+            self.assertIn('未选', self.readiness()['notices'][0]['message'])
 
     def test_readiness_tracks_disappearance_and_reappearance_with_labels(self):
         self.assertTrue(self.readiness()['ready'])

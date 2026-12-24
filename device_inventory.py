@@ -2,7 +2,8 @@
 
 IDs follow OBS's WASAPI/window/display property formats. These are availability
 checks; configure_scene still verifies the selected target against OBS before
-recording. No input listeners, screen pixels or microphone samples are read here.
+recording. No input listeners or microphone samples are read here; window pixels
+are read only by window_pictures(), for the picker, and are not stored.
 """
 import ctypes as C
 from ctypes import wintypes as W
@@ -136,14 +137,31 @@ class DisplayDevice(C.Structure):
                 ('StateFlags', W.DWORD), ('DeviceID', W.WCHAR * 128), ('DeviceKey', W.WCHAR * 128)]
 
 
-def monitors():
+def monitor_pictures(limit=(480, 300)):
+    """[{itemName, itemValue, picture}]: what each display shows at this moment."""
+    return monitors(limit)
+
+
+def monitors(pictures=None):
     callback = C.WINFUNCTYPE(W.BOOL, W.HANDLE, W.HDC, C.POINTER(W.RECT), W.LPARAM)
     user = _dll('user32', [
         ('EnumDisplayMonitors', [W.HDC, C.POINTER(W.RECT), callback, W.LPARAM], W.BOOL),
         ('GetMonitorInfoW', [W.HANDLE, C.POINTER(MonitorInfo)], W.BOOL),
         ('EnumDisplayDevicesW', [W.LPCWSTR, W.DWORD, C.POINTER(DisplayDevice), W.DWORD], W.BOOL),
+        ('GetDC', [W.HWND], W.HDC), ('ReleaseDC', [W.HWND, W.HDC], C.c_int),
     ])
+    gdi = _gdi() if pictures else None
     result = []
+
+    def picture(rect):
+        width, height = rect.right-rect.left, rect.bottom-rect.top
+        screen = user.GetDC(None)
+        if not screen or width < 16 or height < 16:
+            return ''
+        try:
+            return _reduced(gdi, screen, screen, rect.left, rect.top, width, height, pictures)
+        finally:
+            user.ReleaseDC(None, screen)
 
     @callback
     def visit(handle, _dc, _rect, _data):
@@ -156,7 +174,7 @@ def monitors():
             label = f'{device.DeviceString or info.szDevice}: {rect.right-rect.left}×{rect.bottom-rect.top}'
             if info.dwFlags & 1:
                 label += '（主显示器）'
-            result.append(item(label, identity))
+            result.append(dict(item(label, identity), picture=picture(rect)) if pictures else item(label, identity))
         return True
 
     if not user.EnumDisplayMonitors(None, None, visit, 0):
@@ -164,7 +182,84 @@ def monitors():
     return result
 
 
-def windows():
+def _png(width, height, bgrx):
+    import struct, zlib
+    stride, rows = width * 4, bytearray()
+    for y in range(height):
+        line, rgb = bgrx[y*stride:(y+1)*stride], bytearray(width*3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = line[2::4], line[1::4], line[0::4]
+        rows += b'\0' + rgb
+
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(rows, 6)) + chunk(b'IEND', b''))
+
+
+def _gdi():
+    return _dll('gdi32', [
+        ('CreateCompatibleDC', [W.HDC], W.HDC), ('CreateCompatibleBitmap', [W.HDC, C.c_int, C.c_int], W.HBITMAP),
+        ('SelectObject', [W.HDC, W.HGDIOBJ], W.HGDIOBJ), ('DeleteObject', [W.HGDIOBJ], W.BOOL),
+        ('DeleteDC', [W.HDC], W.BOOL), ('SetStretchBltMode', [W.HDC, C.c_int], C.c_int),
+        ('StretchBlt', [W.HDC, C.c_int, C.c_int, C.c_int, C.c_int, W.HDC, C.c_int, C.c_int, C.c_int, C.c_int, W.DWORD], W.BOOL),
+        ('GetStockObject', [C.c_int], W.HGDIOBJ),
+        ('GetDIBits', [W.HDC, W.HBITMAP, C.c_uint, C.c_uint, C.c_void_p, C.c_void_p, C.c_uint], C.c_int)])
+
+
+def _reduced(gdi, like, source, x, y, width, height, limit):
+    """The source rectangle, shrunk to fit `limit`, as a PNG data URL ('' when it cannot be read)."""
+    scale = min(limit[0]/width, limit[1]/height, 1)
+    small = max(1, round(width*scale)), max(1, round(height*scale))
+    small_dc, reduced = gdi.CreateCompatibleDC(like), gdi.CreateCompatibleBitmap(like, *small)
+    try:
+        gdi.SelectObject(small_dc, reduced)
+        gdi.SetStretchBltMode(small_dc, 4)
+        if not gdi.StretchBlt(small_dc, 0, 0, small[0], small[1], source, x, y, width, height, 0x00CC0020):
+            return ''
+        header = (C.c_int32*10)(40, small[0], -small[1], 1 | 32 << 16, 0, 0, 0, 0, 0, 0)
+        pixels = C.create_string_buffer(small[0]*small[1]*4)
+        gdi.SelectObject(small_dc, gdi.GetStockObject(0))
+        if not gdi.GetDIBits(small_dc, reduced, 0, small[1], pixels, header, 0):
+            return ''
+        import base64
+        return 'data:image/png;base64,' + base64.b64encode(_png(small[0], small[1], pixels.raw)).decode('ascii')
+    finally:
+        gdi.DeleteObject(reduced)
+        gdi.DeleteDC(small_dc)
+
+
+def _picture(user, gdi, handle, limit):
+    """A small picture of one window as it is now, without bringing it forward.
+
+    A minimised window has nothing to show and yields ''."""
+    rect = W.RECT()
+    if user.IsIconic(handle) or not user.GetWindowRect(handle, C.byref(rect)):
+        return ''
+    width, height = rect.right-rect.left, rect.bottom-rect.top
+    if width < 16 or height < 16:
+        return ''
+    window_dc = user.GetWindowDC(handle)
+    if not window_dc:
+        return ''
+    full_dc, full = gdi.CreateCompatibleDC(window_dc), gdi.CreateCompatibleBitmap(window_dc, width, height)
+    try:
+        gdi.SelectObject(full_dc, full)
+        # PW_RENDERFULLCONTENT: also pictures windows drawn by the graphics card.
+        if not user.PrintWindow(handle, full_dc, 2):
+            return ''
+        return _reduced(gdi, window_dc, full_dc, 0, 0, width, height, limit)
+    finally:
+        gdi.DeleteDC(full_dc)
+        gdi.DeleteObject(full)
+        user.ReleaseDC(handle, window_dc)
+
+
+def window_pictures(limit=(480, 300)):
+    """[{itemName, itemValue, picture}] for the windows `windows()` lists, read at this moment."""
+    return windows(pictures=limit)
+
+
+def windows(pictures=None):
     callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
     user = _dll('user32', [
         ('EnumWindows', [callback, W.LPARAM], W.BOOL),
@@ -177,6 +272,15 @@ def windows():
         ('FindWindowExW', [W.HWND, W.HWND, W.LPCWSTR, W.LPCWSTR], W.HWND),
     ])
     dwm = _dll('dwmapi', [('DwmGetWindowAttribute', [W.HWND, W.DWORD, C.c_void_p, W.DWORD], C.c_int32)])
+    gdi = None
+    if pictures:
+        for method, args, restype in (
+                ('IsIconic', [W.HWND], W.BOOL), ('GetWindowRect', [W.HWND, C.POINTER(W.RECT)], W.BOOL),
+                ('GetWindowDC', [W.HWND], W.HDC), ('ReleaseDC', [W.HWND, W.HDC], C.c_int),
+                ('PrintWindow', [W.HWND, W.HDC, C.c_uint], W.BOOL)):
+            fn = getattr(user, method)
+            fn.argtypes, fn.restype = args, restype
+        gdi = _gdi()
     internal = {'startmenuexperiencehost.exe', 'applicationframehost.exe', 'peopleexperiencehost.exe',
         'shellexperiencehost.exe', 'microsoft.notes.exe', 'systemsettings.exe', 'textinputhost.exe',
         'searchapp.exe', 'video.ui.exe', 'searchui.exe', 'lockapp.exe', 'cortana.exe', 'gamebar.exe',
@@ -203,7 +307,9 @@ def windows():
             return
         title, cls = C.create_unicode_buffer(length+1), C.create_unicode_buffer(256)
         if user.GetWindowTextW(handle, title, len(title)) and user.GetClassNameW(handle, cls, len(cls)):
-            result.append(item(f'[{executable}]: {title.value}', window_id(title.value, cls.value, executable)))
+            value = window_id(title.value, cls.value, executable)
+            entry = item(f'[{executable}]: {title.value}', value)
+            result.append(dict(entry, picture=_picture(user, gdi, handle, pictures)) if pictures else entry)
 
     @callback
     def visit(handle, _data):

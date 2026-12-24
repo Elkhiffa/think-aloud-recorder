@@ -126,6 +126,11 @@ def input_payload(folder, meta):
                         or not 0 <= row['start'] <= row['end'] <= end + .001):
                     raise ValueError('窗口状态时间位置无效。')
                 base['window_states'].append({key:row[key] for key in ('start','end','state')})
+            # 路径 1：录的是整个屏幕时，哪个窗口算游戏可以在录完后改；前台时间线原样留着，这里按当前选择重新判断。
+            from input_capture import judged_window_states
+            judged = judged_window_states(folder, meta, end, data.get('window_state_invalid_from') if _number(data.get('window_state_invalid_from')) else None)
+            if judged is not None:
+                base['window_states'] = judged
         for key in ('intervals', 'gaps'):
             rows = data.get(key, [])
             if not isinstance(rows, list):
@@ -156,17 +161,6 @@ def input_payload(folder, meta):
                 base[key].append(clean)
         if data.get('error'):
             base['error'] = _safe_error(data['error'])
-        # The durable fence precedes journal/checkpoint cleanup. A crash during
-        # cleanup must not let a stale canonical file bypass the same revocation
-        # that recovery applies. Only the fixed, contained sidecar may be read.
-        from input_capture import _read_revocation
-        marker=Path(folder)/'input-events.revocation.json'
-        revoked=_read_revocation(marker) if marker.resolve().is_relative_to(Path(folder).resolve()) else 0.
-        if revoked is not None and revoked<end:
-            for key in ('intervals','gaps'):
-                base[key]=[dict(row,end=min(row['end'],revoked)) for row in base[key] if row['start']<revoked]
-            base['gaps'].append(dict(start=revoked,end=end,type='capture',reason='前台边界无法确认，不可信操作数据已清除'))
-            base.update(state='failed',error='操作记录存在撤销区间，已隐藏不可信数据。')
         from input_capture import capture_notice, compact_gaps
         base['gaps'] = compact_gaps(base['gaps'])
         notice = capture_notice(data, base['intervals'], base['gaps'], base.get('window_states'))
@@ -183,6 +177,26 @@ def contained_file(folder, name):
     if not path.is_relative_to(folder) or not path.is_file():
         raise ValueError('场次文件不存在或不属于此场次：' + name)
     return path
+
+
+def transcription_status(folder, meta):
+    """(state, error): pending / ready / failed / no_narration / not_started. Review shows it; agent_cli
+    transcription-status lets an agent wait for it."""
+    transcription_state = meta.get('transcription_state')
+    if transcription_state not in ('pending', 'ready', 'failed'):
+        transcription_state = 'failed' if meta.get('state') == '失败' else ('ready' if (Path(folder) / '录像.whisper.json').is_file() else 'pending')
+    transcription_error = _safe_error(meta.get('error')) if transcription_state == 'failed' else ''
+    if not (Path(folder) / '录像.whisper.json').is_file() and (transcription_state == 'ready' or
+            (meta.get('transcription_state') is None and meta.get('state') == '可回看')):
+        transcription_state='failed'
+        transcription_error='已完成的逐字稿文件缺失，请恢复文件或重新转写；录像仍可回看。'
+    if meta.get('narration') is False:
+        # 路径 1：没有麦克风时只录了画面和操作，没有口述可转写。
+        transcription_state = 'no_narration'
+    elif transcription_state == 'pending' and meta.get('state') == '待整理' and not meta.get('background_processing'):
+        # 路径 1（QA F1）：仅录制或转写未就绪时录的场次，停在“待整理”、没有排队：不是“转写中”。
+        transcription_state = 'not_started'
+    return transcription_state, transcription_error
 
 
 def review_payload(folder, meta, segments, *, desktop=False):
@@ -202,20 +216,7 @@ def review_payload(folder, meta, segments, *, desktop=False):
             segment['speaker_id'] = row['speaker_id']
         clean.append(segment)
     clean.sort(key=lambda row: row['start'])
-    transcription_state = meta.get('transcription_state')
-    if transcription_state not in ('pending', 'ready', 'failed'):
-        transcription_state = 'failed' if meta.get('state') == '失败' else ('ready' if (Path(folder) / '录像.whisper.json').is_file() else 'pending')
-    transcription_error = _safe_error(meta.get('error')) if transcription_state == 'failed' else ''
-    if not (Path(folder) / '录像.whisper.json').is_file() and (transcription_state == 'ready' or
-            (meta.get('transcription_state') is None and meta.get('state') == '可回看')):
-        transcription_state='failed'
-        transcription_error='已完成的逐字稿文件缺失，请恢复文件或重新转写；录像仍可回看。'
-    if meta.get('narration') is False:
-        # 路径 1：没有麦克风时只录了画面和操作，没有口述可转写。
-        transcription_state = 'no_narration'
-    elif transcription_state == 'pending' and meta.get('state') == '待整理' and not meta.get('background_processing'):
-        # 路径 1（QA F1）：仅录制或转写未就绪时录的场次，停在“待整理”、没有排队：不是“转写中”。
-        transcription_state = 'not_started'
+    transcription_state, transcription_error = transcription_status(folder, meta)
     from speaker_roles import speaker_payload
     from agent_protocol import preprocessing_status
     narration = None
@@ -429,7 +430,7 @@ class ReviewAPI:
 
     def _snapshot_revision(self):
         files=[]
-        for name in ('session.json','录像.whisper.json','input-events.json','input-events.revocation.json','input-events.corrections.json',
+        for name in ('session.json','录像.whisper.json','input-events.json','input-events.corrections.json',
                      '录像.mp4','口述.flac','agent-ready.json','agent-state.json','experience-events.json','experience-event-edits.json'):
             try:
                 info=(self._folder/name).stat()

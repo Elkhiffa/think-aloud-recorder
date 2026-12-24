@@ -389,6 +389,12 @@ class StockOutputEnvironmentTests(unittest.TestCase):
         self.child.environ.return_value={'OBS_PLUGINS_PATH':'synthetic custom modules'}
         self.assertFalse(self.check())
 
+    def test_service_lists_obs_caches_once_online_do_not_keep_it_running(self):
+        # Path: closing the app after OBS has been online; it wrote twitch_ingests.json by itself.
+        for name in ('twitch_ingests.json','amazon_ivs_ingests.json'):
+            recorder.write(self.settings/'plugin_config/rtmp-services'/name,{'ingests':[]})
+        self.assertTrue(self.check())
+
     def test_portable_flag_required_and_missing_baseline_or_permission_denied_is_unknown(self):
         self.child.cmdline.return_value=['obs64.exe']
         self.assertFalse(self.check())

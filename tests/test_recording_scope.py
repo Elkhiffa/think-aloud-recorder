@@ -16,7 +16,7 @@ class RecordingScopeTests(unittest.TestCase):
         self.temp=TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.now=100.
         self.capture=InputRecorder(self.temp.name,lambda:SimpleNamespace(start=lambda callback:None,stop=lambda:None),
-                                   clock=lambda:self.now,flush_interval=1000,recording_scope='all')
+                                   clock=lambda:self.now,flush_interval=1000)
         self.capture.start();self.addCleanup(self.capture.stop)
     def send(self,kind,t,**fields):
         self.now=100+t;self.capture.feed(dict(type=kind,timestamp=self.now,**fields))
@@ -37,17 +37,25 @@ class RecordingScopeTests(unittest.TestCase):
                          [('unknown',0,.1),('foreground',.1,2),('background',2,8),('foreground',8,9)])
         self.assertEqual(value['gaps'],[])
 
+    def test_every_window_that_came_to_the_front_is_kept_beside_the_inputs(self):
+        self.send('front',.1,hwnd=11,pid=5,exe='game.exe',window_class='Game',title='Game [time 1]')
+        self.send('front',2,hwnd=22,pid=6,exe='notes.exe',window_class='Notes',title='Reference')
+        self.capture._flush()
+        kept=json.loads((Path(self.temp.name)/'front-windows.json').read_text(encoding='utf-8'))
+        self.assertEqual([(w['start'],w['hwnd'],w['exe'],w['window_class']) for w in kept['windows']],
+                         [(.1,11,'game.exe','Game'),(2,22,'notes.exe','Notes')])
+        self.assertEqual(self.capture.stop(duration=3)['intervals'],[])
+
     def test_late_or_unavailable_window_state_never_erases_physical_input(self):
         self.send('focus',.1,foreground=True);self.key('keyboard','W',1)
         self.send('watermark',2);self.capture._flush()
-        self.send('invalidate',1.5);self.key('keyboard','W',4,False)
+        self.send('focus_error',1.5);self.key('keyboard','W',4,False)
         self.key('dualsense','Cross',5);self.key('dualsense','Cross',6,False)
         self.send('watermark',7)
         value=self.capture.stop(duration=7)
         self.assertEqual(value['state'],'complete');self.assertNotIn('error',value)
         self.assertEqual([(r['code'],r['end']) for r in value['intervals']],[('W',4),('Cross',6)])
         self.assertEqual(value['window_states'][-1],dict(start=1.5,end=7,state='unknown'))
-        self.assertFalse(Path(self.temp.name,'input-events.revocation.json').exists())
         recovered=recover_capture(self.temp.name,7)
         self.assertEqual(recovered['intervals'],value['intervals'])
         self.assertEqual(recovered['window_states'],value['window_states'])
@@ -82,18 +90,13 @@ class RecordingScopeTests(unittest.TestCase):
         self.assertEqual(len(public['intervals']), 3)
 
     def test_native_window_failure_forwarding_preserves_cause_without_stopping_all_scope(self):
-        source = WindowsInputSource(TargetWindow(1, 2, 3, 'test'), 'unused', capture_all=True)
+        source = WindowsInputSource(TargetWindow(1, 2, 3, 'test'), 'unused')
         diagnostic = dict(component='foreground_observer', exception_type='OSError', winerror=5)
         source._observer = SimpleNamespace(diagnostic=diagnostic)
         events = []; source.callback = events.append
         source._invalidate(101)
         self.assertEqual(events, [dict(type='focus_error', timestamp=101, diagnostic=diagnostic)])
         self.assertFalse(source._stop.is_set())
-        source.capture_all = False
-        source._invalidate(100)
-        self.assertEqual(events[-1]['type'], 'invalidate')
-        self.assertEqual(events[-1]['diagnostic'], diagnostic)
-        self.assertTrue(source._stop.is_set())
 
     def test_observer_start_failure_preserves_sanitized_exception(self):
         from input_capture import InputCaptureError
@@ -122,19 +125,11 @@ class RecordingScopeTests(unittest.TestCase):
             self.assertTrue(any(g['start']==3 and g['end']==4 for g in result['gaps']))
             self.assertFalse(any(g['type']=='window' for g in result['gaps']))
 
-    def test_video_trim_cuts_both_input_and_context_without_losing_prefix(self):
-        self.send('focus',1,foreground=False);self.key('keyboard','A',2);self.key('keyboard','A',6,False)
-        result=self.capture.stop(duration=7,trim_to=4)
-        self.assertEqual(result['intervals'][0]['end'],4)
-        self.assertEqual(result['window_states'][-1]['end'],4)
-        self.assertIn('"type":"window"',self.capture.journal_path.read_text(encoding='utf-8'))
-
     def test_all_input_source_flushes_without_foreground_acknowledgements(self):
-        source=WindowsInputSource(TargetWindow(1,2,3,'test'),'unused',lambda:110.,capture_all=True)
+        source=WindowsInputSource(TargetWindow(1,2,3,'test'),'unused',lambda:110.)
         source._capture_started=100
         source._observer=SimpleNamespace(ledger=ForegroundLedger(),error=None)
         result=[];source.callback=result.append
-        source._foreground=lambda:False
         for device,code in [('keyboard','W'),('mouse','MouseLeft'),('xbox','A')]:
             source._emit(dict(type='button',timestamp=102,device=device,code=code,down=True))
         source._flush_pending()
@@ -166,9 +161,8 @@ class RecordingScopeTests(unittest.TestCase):
              patch('input_capture_devices.resolve_sdl',return_value='synthetic.dll'), \
              patch('input_capture_windows.WindowsInputSource') as native:
             capture=prepare_capture({'record_inputs':True,'window':'synthetic'},self.temp.name,clock=lambda:100)
-            self.assertEqual(capture.recording_scope,'all')
             capture.source_factory()
-            self.assertEqual(native.call_args.kwargs,{'capture_all':True})
+            self.assertEqual(native.call_args.kwargs,{})
 
 
 if __name__=='__main__':unittest.main()

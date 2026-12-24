@@ -222,5 +222,51 @@ class DeskWindowTests(unittest.TestCase):
         self.assertEqual(self.manager._desks, {})
 
 
+class LocateReviewTests(unittest.TestCase):
+    """触发路径：1 → 设计师逐行核对导出表，每行在场次库里 Ctrl+G 粘贴定位码或开着跟随剪贴板 → 每行都开一扇新回看 → 核对几十行叠出几十扇窗。"""
+    def setUp(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        self.windows = []
+
+        def create_window(title, **options):
+            window = Mock(title=title, uid='r%d' % len(self.windows))
+            window.events.loaded, window.events.closed = Event(), Event()
+            self.windows.append(window)
+            return window
+
+        def prepare_window(root, session, at, focus):
+            page = Mock()
+            page.as_uri.return_value = 'file:///review.html'
+            return page, {'title': '游戏', 'id': session.path.name}
+        self.manager = WindowManager(Mock(root=Path('C:/app')), SimpleNamespace(screens=[], create_window=create_window))
+        api = lambda *args: Mock(_error=None, **{'_ready.wait.return_value': True})
+        for target, value in (('review_runtime.ReviewAPI', api), ('review_runtime.prepare_window', prepare_window),
+                              ('window_chrome.WindowChrome', Mock)):
+            patcher = patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.session = lambda name: SimpleNamespace(path=Path('D:/库/场次') / name)
+
+    def test_locate_keeps_one_review_window_and_other_entries_keep_their_own(self):
+        self.manager.open_review(self.session('s1'), 40.0, None, locate=True)
+        self.manager.open_review(self.session('s1'), 1118.5, None, locate=True)
+        first = self.windows[0]
+        self.assertEqual(len(self.windows), 1, 'the same session seeks in place')
+        first.evaluate_js.assert_called_once_with('window.reviewSeek&&window.reviewSeek(1118.5)')
+        self.manager.open_review(self.session('s2'), 12.0, None, locate=True)
+        first.destroy.assert_called_once()
+        first.events.closed.handler()
+        self.assertEqual(len(self.windows), 2)
+        self.assertIs(self.manager._located[0], self.windows[1], 'another session replaces the window')
+        self.manager.open_review(self.session('s2'), 30.0, dict(tab='events', event='e1'))
+        self.assertEqual(len(self.windows), 3, 'a problem row in the library still opens its own review')
+        self.windows[1].destroy.assert_not_called()
+        self.windows[1].events.closed.handler()
+        self.assertIsNone(self.manager._located)
+        self.manager.open_review(self.session('s2'), 5.0, None, locate=True)
+        self.assertEqual(len(self.windows), 4, 'after the user closes it, the next code opens a fresh one')
+
+
 if __name__ == '__main__':
     unittest.main()

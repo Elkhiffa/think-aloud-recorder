@@ -356,10 +356,9 @@ class ReviewTests(unittest.TestCase):
     def test_export_uses_same_public_inputs_as_html_and_excludes_recovery_files(self):
         recorder.write(self.folder/'input-events.json',dict(version=1,state='complete',duration=5,timebase='video_seconds',
             intervals=[dict(id='safe',device='keyboard',code='W',label='W',kind='button',start=.5,end=1),
-                       dict(id='revoked',device='keyboard',code='A',label='A',kind='button',start=3,end=4)],gaps=[],
+                       dict(id='later',device='keyboard',code='A',label='A',kind='button',start=3,end=4)],gaps=[],
             active=[dict(code='private checkpoint field')],journal='input-events.journal'))
         (self.folder/'input-events.journal').write_text('private raw journal sentinel',encoding='utf-8')
-        recorder.write(self.folder/'input-events.revocation.json',dict(version=1,invalid_from=2))
         original={p:p.read_bytes() for p in self.folder.glob('input-events.*')}
         with patch('review_runtime.render_player',wraps=render_player) as render:
             archive=recorder.Session(self.folder).package()
@@ -367,28 +366,13 @@ class ReviewTests(unittest.TestCase):
             name='场次/synthetic/input-events.json'
             data=bundle.read(name)
             public=json.loads(data)
-            self.assertEqual([row['code'] for row in public['intervals']],['W'])
+            self.assertEqual([row['code'] for row in public['intervals']],['W','A'])
             self.assertNotIn('active',public)
             self.assertNotIn('journal',public)
             self.assertEqual(public,render.call_args.args[1]['inputs'])
             self.assertEqual(json.loads(bundle.read('校验清单.json'))[name],hashlib.sha256(data).hexdigest())
             self.assertEqual([n for n in bundle.namelist() if '/input-events.' in n],[name])
         for path,data in original.items():self.assertEqual(path.read_bytes(),data)
-
-    def test_revocation_alone_changes_revision_and_hides_stale_input_file(self):
-        recorder.write(self.folder/'input-events.json',dict(version=1,state='complete',duration=5,timebase='video_seconds',
-            intervals=[dict(id='one',device='keyboard',code='A',kind='button',start=1,end=4)],gaps=[]))
-        api=ReviewAPI(self.folder,{})
-        first=api.get_snapshot()['data']
-        recorder.write(self.folder/'input-events.revocation.json',dict(version=1,invalid_from=2))
-        second=api.get_snapshot(first['revision'])['data']
-        self.assertNotEqual(first['revision'],second['revision'])
-        self.assertEqual(second['inputs']['intervals'][0]['end'],2)
-        self.assertEqual(second['inputs']['state'],'failed')
-        (self.folder/'input-events.revocation.json').write_text('invalid synthetic marker',encoding='utf-8')
-        third=api.get_snapshot(second['revision'])['data']
-        self.assertEqual(third['inputs']['intervals'],[])
-        self.assertEqual(third['inputs']['state'],'failed')
 
     def test_layout_preferences_merge_between_windows_without_changing_session(self):
         before = {p.name: p.read_bytes() for p in self.folder.iterdir()}

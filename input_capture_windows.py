@@ -64,7 +64,7 @@ def resolve_target(value):
     title, window_class, exe = parse_obs_window(value)
     user, _ = winapi()
     import psutil
-    found = []
+    found, same_class = [], []
     callback_type = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
     user.EnumWindows.argtypes, user.EnumWindows.restype = [callback_type, W.LPARAM], W.BOOL
 
@@ -75,19 +75,23 @@ def resolve_target(value):
         text, cls = C.create_unicode_buffer(4096), C.create_unicode_buffer(512)
         user.GetWindowTextW(hwnd, text, len(text))
         user.GetClassNameW(hwnd, cls, len(cls))
-        if text.value != title or cls.value != window_class:
+        if cls.value != window_class:
             return True
         pid = W.DWORD()
         user.GetWindowThreadProcessId(hwnd, C.byref(pid))
         try:
             process = psutil.Process(pid.value)
             if process.name().casefold() == exe.casefold():
-                found.append(TargetWindow(int(hwnd), pid.value, process.create_time(), cls.value))
+                (found if text.value == title else same_class).append(
+                    TargetWindow(int(hwnd), pid.value, process.create_time(), cls.value))
         except psutil.Error:
             pass
         return True
 
     user.EnumWindows(visit, 0)
+    # The title may carry a running clock; without a title match the class
+    # and executable must still point at one window.
+    found = found or same_class
     if len(found) != 1:
         raise InputCaptureError('目标窗口尚未打开或存在重名窗口，请刷新并重新选择。')
     return found[0]
@@ -326,23 +330,18 @@ class SystemTickClock:
 
 
 class ForegroundLedger:
-    """Timestamped foreground history; authorization never uses current focus alone."""
+    """Timestamped foreground history. Inputs do not depend on it; it only labels them."""
     def __init__(self):
         self.lock = threading.Lock()
         self.transitions = []
         self.watermark = float('-inf')
-        self.uncertain = []
-        self.invalid_from = None
 
-    def note(self, foreground, timestamp, observed=None):
+    def note(self, foreground, timestamp):
         with self.lock:
             if self.transitions and timestamp < self.transitions[-1][0]:
-                self.uncertain.append((timestamp, observed if observed is not None else self.watermark))
-                self.invalid_from = timestamp if self.invalid_from is None else min(self.invalid_from, timestamp)
+                # A notification that arrives late (the game stalled): a later transition
+                # is already known and stays the newer truth.
                 return
-            if timestamp < self.watermark:
-                self.uncertain.append((timestamp, observed if observed is not None else self.watermark))
-                self.invalid_from = timestamp if self.invalid_from is None else min(self.invalid_from, timestamp)
             self.transitions.append((timestamp, bool(foreground)))
 
     def publish(self, timestamp):
@@ -353,13 +352,10 @@ class ForegroundLedger:
         """Recover a missed notification from this observation forward only.
 
         Called on an acknowledged marker, not on the input delivery thread.
-        Never backdate the recovered transition or authorize the pending past.
-        The uncertain boundary remains excluded and late WinEvents still revoke.
+        Never backdate the recovered transition.
         """
         with self.lock:
             if not self.transitions or self.transitions[-1][1] != bool(foreground):
-                boundary = max(self.watermark, self.transitions[-1][0] if self.transitions else timestamp)
-                self.uncertain.append((boundary, timestamp))
                 self.transitions.append((timestamp, bool(foreground)))
                 return True
         return False
@@ -368,27 +364,10 @@ class ForegroundLedger:
         with self.lock:
             return list(self.transitions[cursor:]), len(self.transitions), self.watermark
 
-    def authorized(self, timestamp):
-        with self.lock:
-            if timestamp > self.watermark or not self.transitions or timestamp < self.transitions[0][0]:
-                return False
-            # SDL's clock is separate from Win32's; discard a conservative
-            # boundary band rather than classify near-transition samples.
-            if any(abs(timestamp - at) <= .032 for at, _ in self.transitions):
-                return False
-            if any(a <= timestamp <= b for a, b in self.uncertain):
-                return False
-            for at, foreground in reversed(self.transitions):
-                if at <= timestamp:
-                    return foreground
-        return False
-
-
 class ForegroundObserver:
     """A dedicated WinEvent pump remains responsive if capture or disk stalls."""
-    def __init__(self, target, clock, invalidated=None, mapper=None):
+    def __init__(self, target, clock, mapper=None):
         self.target, self.clock = target, clock
-        self.invalidated = invalidated
         self.mapper = mapper
         self.ledger = ForegroundLedger()
         self.ready, self.stopping = threading.Event(), threading.Event()
@@ -400,6 +379,12 @@ class ForegroundObserver:
         self.focus_reconciliations = 0
         self._focus_candidate = None
         self.marker_hwnd = None
+        # Which window was in front, whatever the chosen target is: the record a
+        # later re-judgement of 'game in front' is made from.
+        self.fronts = []
+        self._front_lock = threading.Lock()
+        self._front_last = self._front_candidate = None
+        self._front_names = {}
 
     def start(self):
         self.thread = threading.Thread(target=self._run, name='InputForegroundEvents', daemon=True)
@@ -412,6 +397,47 @@ class ForegroundObserver:
         self.stopping.set()
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(timeout=2)
+
+    def _is_target(self, hwnd):
+        return bool(self.target.hwnd) and hwnd == self.target.hwnd
+
+    def _note_front(self, user, hwnd, at):
+        hwnd = int(hwnd or 0)
+        if hwnd == self._front_last:
+            return
+        self._front_last = hwnd
+        row = dict(hwnd=hwnd, pid=0, exe='', window_class='', title='')
+        if hwnd:
+            try:
+                pid, text, cls = W.DWORD(), C.create_unicode_buffer(512), C.create_unicode_buffer(256)
+                user.GetWindowThreadProcessId(hwnd, C.byref(pid))
+                user.GetWindowTextW(hwnd, text, len(text))
+                user.GetClassNameW(hwnd, cls, len(cls))
+                if pid.value not in self._front_names:
+                    import psutil
+                    try:
+                        self._front_names[pid.value] = psutil.Process(pid.value).name()
+                    except psutil.Error:
+                        self._front_names[pid.value] = ''
+                row.update(pid=pid.value, exe=self._front_names[pid.value], window_class=cls.value, title=text.value)
+            except Exception:
+                pass  # the switch itself is still a fact worth keeping
+        with self._front_lock:
+            self.fronts.append((at, row))
+
+    def _confirm_front(self, user, at):
+        live = int(user.GetForegroundWindow() or 0)
+        if live == self._front_last:
+            self._front_candidate = None
+        elif self._front_candidate is None or self._front_candidate[0] != live:
+            self._front_candidate = (live, at)
+        elif at - self._front_candidate[1] >= .064:
+            self._note_front(user, live, at)
+            self._front_candidate = None
+
+    def drain_fronts(self, cursor):
+        with self._front_lock:
+            return list(self.fronts[cursor:]), len(self.fronts)
 
     def _confirm_focus(self, active, at):
         current = self.ledger.transitions[-1][1] if self.ledger.transitions else None
@@ -453,15 +479,15 @@ class ForegroundObserver:
 
             @callback_type
             def changed(_hook, event, hwnd, obj, child, thread, stamp_ms):
-                now = self.clock()
                 if event == marker_event and hwnd == marker_window and obj == marker_object:
                     fence = waiting.pop(child, None)
                     if fence is not None:
                         # Games can leave the WinEvent state stale. Check the
                         # live HWND on this independent observer's acknowledged
                         # queue turn; old queued input remains outside coverage.
-                        observed_focus = user.GetForegroundWindow() == self.target.hwnd
+                        observed_focus = self._is_target(user.GetForegroundWindow())
                         self._confirm_focus(observed_focus, mapper.now())
+                        self._confirm_front(user, mapper.now())
                         # The same OUTOFCONTEXT hook receives all preceding
                         # foreground callbacks before this marker. The 32 ms
                         # margin bounds common 10-16 ms system tick resolution.
@@ -472,14 +498,14 @@ class ForegroundObserver:
                     return
                 if event != 3:
                     return
-                self.ledger.note(hwnd == self.target.hwnd, mapper.from_tick32(stamp_ms), now)
-                if self.ledger.invalid_from is not None and self.invalidated:
-                    self.invalidated(self.ledger.invalid_from)
+                self.ledger.note(self._is_target(hwnd), mapper.from_tick32(stamp_ms))
+                self._note_front(user, hwnd, mapper.from_tick32(stamp_ms))
 
             hook = user.SetWinEventHook(3, marker_event, None, changed, 0, 0, 0)  # One ordered queue for focus and markers
             if not hook:
                 raise InputCaptureError('无法订阅前台窗口变化。')
-            self.ledger.note(user.GetForegroundWindow() == self.target.hwnd, mapper.now())
+            self.ledger.note(self._is_target(user.GetForegroundWindow()), mapper.now())
+            self._note_front(user, user.GetForegroundWindow(), mapper.now())
             message = W.MSG()
             while not self.stopping.is_set():
                 while user.PeekMessageW(C.byref(message), None, 0, 0, 1):
@@ -489,7 +515,8 @@ class ForegroundObserver:
                     waiting[sequence] = mapper.now()
                     user.NotifyWinEvent(marker_event, marker_window, marker_object, sequence)
                 elif self.clock() - min(waiting.values()) > 1.:
-                    raise InputCaptureError('前台事件确认超时，操作采集已停止。')
+                    # The machine stalled for a moment: ask again, an old answer is ignored.
+                    waiting.clear()
                 self.stopping.wait(.004)
         except Exception as error:
             from input_capture import failure_event
@@ -506,22 +533,19 @@ _SOURCE_LOCK = threading.Lock()
 
 
 class WindowsInputSource:
-    def __init__(self, target, sdl_path, clock=time.perf_counter, *, capture_all=False):
+    def __init__(self, target, sdl_path, clock=time.perf_counter):
         self.target, self.sdl_path, self.clock = target, sdl_path, clock
-        self.capture_all = capture_all
         self._capture_started = float('inf')
         self._context_failed = False
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._thread = None
         self._error = None
-        self._eligible = False
-        self._eligible_since = float('inf')
         self._controllers = None
         self._observer = None
         self._pending = []
         self._focus_cursor = 0
-        self._invalid_sent = None
+        self._front_cursor = 0
         self._mouse_xy = None
         self._mouse_accum = [0, 0]
         self._mouse_stamp = 0.
@@ -561,61 +585,23 @@ class WindowsInputSource:
         self.callback(event)
         self._stop.set()
 
-    def _foreground(self):
-        if self.user.GetForegroundWindow() != self.target.hwnd:
-            return False
-        if self.kernel.WaitForSingleObject(self.process_handle, 0) != 258:
-            return False
-        pid = W.DWORD()
-        self.user.GetWindowThreadProcessId(self.target.hwnd, C.byref(pid))
-        return pid.value == self.target.pid
-
-    def _focus(self):
-        foreground = self._foreground()
-        if foreground != self._eligible:
-            self._eligible = foreground
-            if self.capture_all:
-                return foreground
-            self._eligible_since = self.clock() if foreground else float('inf')
-            self._mouse_xy = None
-            self._mouse_accum = [0, 0]
-            self._motion_started = False
-            self._resume_due = self.clock() + .064 if foreground else None
-            if not foreground:
-                self._buttons.active.clear()
-        return foreground
-
     def _resume_if_stable(self):
         if self._resume_due is None or self.clock() < self._resume_due:
             return
         self._resume_due = None
-        if not self.capture_all and not self._foreground():
-            self._focus()
-            return
-        # 路径 1/5：启动或回到游戏时，Windows 可能遗留 F4 的按住状态。
+        # 路径 1/5：启动时，Windows 可能遗留 F4 的按住状态。
         # Only Raw Input starts keyboard/mouse presses; a state snapshot cannot
         # establish that a press happened. Controller snapshots are independent.
-        if self._controllers and (self.capture_all or self._foreground()):
+        if self._controllers:
             self._controllers.resume()
 
     def _emit(self, event):
-        if event['type'] in ('connect', 'disconnect'):
+        if event['type'] in ('connect', 'disconnect', 'notice'):
             self._pending.append(event)
             return
-        if self.capture_all:
-            if event.get('timestamp', self.clock()) >= self._capture_started:
-                self._pending.append(dict(event))
-                self._buttons.observe(event)
-            return
-        # Re-check for each event; never trust a foreground state cached by a
-        # previous timer iteration. Also discard older messages queued outside.
-        if not self._focus() or event.get('timestamp', 0) < self._eligible_since:
-            return
-        if self.clock() - event.get('timestamp', self.clock()) > 2:
-            self._pending.append({'type': 'coverage_gap', 'timestamp': event['timestamp'], 'end': self.clock()})
-            return
-        self._pending.append(dict(event, foreground=True))
-        self._buttons.observe(event)
+        if event.get('timestamp', self.clock()) >= self._capture_started:
+            self._pending.append(dict(event))
+            self._buttons.observe(event)
 
     def _reconcile_buttons(self, queue_drained=True):
         now = self.clock()
@@ -624,8 +610,6 @@ class WindowsInputSource:
         if not queue_drained or now < self._button_sample_at:
             return
         self._button_sample_at = now + .1
-        if not self.capture_all and not self._foreground():
-            return
         raised = self._button_probe.raised_foreground()
         if raised != self._raised:
             self._raised = raised
@@ -639,58 +623,27 @@ class WindowsInputSource:
 
     def _invalidate(self, timestamp):
         diagnostic = getattr(self._observer, 'diagnostic', None) or {'component': 'foreground_context'}
-        if self.capture_all:
-            if not self._context_failed:
-                self.callback({'type': 'focus_error', 'timestamp': timestamp, 'diagnostic': diagnostic})
-            self._context_failed = True
-            return
-        if self._invalid_sent is None or timestamp < self._invalid_sent:
-            self._invalid_sent = timestamp
-            self.callback({'type': 'invalidate', 'timestamp': timestamp, 'diagnostic': diagnostic})
-        self._stop.set()
+        if not self._context_failed:
+            self.callback({'type': 'focus_error', 'timestamp': timestamp, 'diagnostic': diagnostic})
+        self._context_failed = True
 
     def _flush_pending(self, through=None):
-        if self.capture_all:
-            ledger = self._observer.ledger
-            if ledger.invalid_from is not None or self._observer.error:
-                at = ledger.invalid_from if ledger.invalid_from is not None else ledger.watermark
-                self._invalidate(at if math.isfinite(at) else self._capture_started)
-            if not self._context_failed:
-                transitions, self._focus_cursor, _ = ledger.drain(self._focus_cursor)
-                self._pending.extend({'type':'focus','timestamp':stamp,'foreground':active} for stamp,active in transitions)
-            watermark = self.clock() if through is None else through
-            ready = sorted((e for e in self._pending if e['timestamp'] <= watermark), key=lambda e:e['timestamp'])
-            self._pending = [e for e in self._pending if e['timestamp'] > watermark]
-            for event in ready:
-                self.callback(event)
-            # Input persistence no longer waits for foreground notification.
-            self.callback({'type':'watermark','timestamp':watermark})
-            return
-        if self._observer.ledger.invalid_from is not None:
-            self._invalidate(self._observer.ledger.invalid_from)
-            self._pending.clear()
-            return
+        ledger = self._observer.ledger
         if self._observer.error:
-            raise InputCaptureError('前台窗口验证中断，操作采集已停止。')
-        transitions, self._focus_cursor, watermark = self._observer.ledger.drain(self._focus_cursor)
-        if through is not None:
-            watermark = min(watermark, through)
-        self._pending.extend({'type': 'focus', 'timestamp': stamp, 'foreground': active} for stamp, active in transitions)
-        ready = sorted((e for e in self._pending if e['timestamp'] <= watermark), key=lambda e: (e['timestamp'], e['type'] != 'focus'))
+            self._invalidate(ledger.watermark if math.isfinite(ledger.watermark) else self._capture_started)
+        drain = getattr(self._observer, 'drain_fronts', None)
+        fronts, self._front_cursor = drain(self._front_cursor) if drain else ([], 0)
+        self._pending.extend(dict(row, type='front', timestamp=stamp) for stamp, row in fronts)
+        if not self._context_failed:
+            transitions, self._focus_cursor, _ = ledger.drain(self._focus_cursor)
+            self._pending.extend({'type':'focus','timestamp':stamp,'foreground':active} for stamp,active in transitions)
+        watermark = self.clock() if through is None else through
+        ready = sorted((e for e in self._pending if e['timestamp'] <= watermark), key=lambda e:e['timestamp'])
         self._pending = [e for e in self._pending if e['timestamp'] > watermark]
         for event in ready:
-            if event['type'] == 'focus' and event.get('foreground'):
-                # A missed focus notification may recover after the polling
-                # gate already resumed. Re-sample controller state after the new
-                # validated boundary instead of losing an entire long hold.
-                self._resume_due = self.clock() + .064
-            if event['type'] in ('focus', 'connect', 'disconnect', 'coverage_gap', 'blocked') or self._observer.ledger.authorized(event['timestamp']):
-                self.callback(event)
-            else:
-                self.callback({'type': 'coverage_gap', 'timestamp': event['timestamp'],
-                               'end': event['timestamp'], 'reason': '前台归属无法确认，此次输入未记录'})
-        if math.isfinite(watermark):
-            self.callback({'type': 'watermark', 'timestamp': watermark})
+            self.callback(event)
+        # Input persistence does not wait for foreground notification.
+        self.callback({'type':'watermark','timestamp':watermark})
 
     def _stamp(self):
         # Win32 message time preserves short press/release spacing even when a
@@ -701,8 +654,6 @@ class WindowsInputSource:
         return self.clock() - age / 1000.
 
     def _raw(self, handle):
-        if not self.capture_all and not self._focus():
-            return
         size = W.UINT()
         if self.user.GetRawInputData(handle, 0x10000003, None, C.byref(size), C.sizeof(Header)) == 0xffffffff:
             raise InputCaptureError('读取原始输入失败。')
@@ -713,7 +664,7 @@ class WindowsInputSource:
             raise InputCaptureError('读取原始输入失败。')
         raw = C.cast(buffer, C.POINTER(RawInput)).contents
         stamp = self._stamp()
-        if stamp < (self._capture_started if self.capture_all else self._eligible_since):
+        if stamp < self._capture_started:
             return
         if raw.header.type == 1:
             key = raw.data.keyboard
@@ -753,7 +704,7 @@ class WindowsInputSource:
 
     def _run(self):
         acquired = _SOURCE_LOCK.acquire(blocking=False)
-        hwnd = instance = process_handle = None
+        hwnd = instance = None
         class_name = 'ThinkAloudInput-' + uuid.uuid4().hex
         registered = raw_registered = False
         stage = 'source_start'
@@ -762,20 +713,11 @@ class WindowsInputSource:
                 raise InputCaptureError('已有场次正在采集操作。')
             self.user, self.kernel = winapi()
             self._button_probe = ButtonStateProbe(self.user, self.kernel)
-            import psutil
-            if psutil.Process(self.target.pid).create_time() != self.target.created:
-                raise InputCaptureError('目标程序已重新启动，请重新开始录制。')
-            process_handle = self.kernel.OpenProcess(0x100000 | 0x1000, False, self.target.pid)
-            if not process_handle:
-                raise InputCaptureError('无法验证目标进程，请检查程序权限。')
-            self.process_handle = process_handle
             self._mapper = SystemTickClock(self.clock, self.kernel.GetTickCount64)
-            self._observer = ForegroundObserver(self.target, self.clock, self._invalidate, self._mapper)
+            self._observer = ForegroundObserver(self.target, self.clock, self._mapper)
             try:
                 self._observer.start()
             except InputCaptureError:
-                if not self.capture_all:
-                    raise
                 # Window state may be unavailable without losing physical input.
                 self._invalidate(self.clock())
             wndproc_type = C.WINFUNCTYPE(C.c_ssize_t, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
@@ -820,22 +762,18 @@ class WindowsInputSource:
             if not hwnd:
                 raise InputCaptureError('无法创建操作采集窗口。')
             from input_capture_devices import SDLControllers
-            self._controllers = SDLControllers(self.sdl_path, self._emit, self.clock,
-                                                (lambda: True) if self.capture_all else self._foreground)
+            self._controllers = SDLControllers(self.sdl_path, self._emit, self.clock)
             devices = (RawDevice * 2)(RawDevice(1, 2, 0x100, hwnd), RawDevice(1, 6, 0x100, hwnd))
             if not self.user.RegisterRawInputDevices(devices, 2, C.sizeof(RawDevice)):
                 raise InputCaptureError('无法订阅键鼠输入，请检查程序权限。')
             raw_registered = True
             self._capture_started = self.clock()
             self.callback({'type': 'ready', 'timestamp': self.clock()})
-            self._focus()
-            if self.capture_all:
-                self._resume_due = self.clock()
+            self._resume_due = self.clock()
             self._ready.set()
             message = W.MSG()
             while not self._stop.is_set():
                 stage = 'window_context'
-                self._focus()
                 count = 0
                 while self.user.PeekMessageW(C.byref(message), None, 0, 0, 1):
                     self.user.TranslateMessage(C.byref(message))
@@ -853,11 +791,6 @@ class WindowsInputSource:
             stop_at = self.clock()
             for event in self._buttons.finish(stop_at):
                 self._emit(event)
-            # Wait only for a real marker acknowledgement, never advance a fence
-            # merely because wall time elapsed. Unconfirmed tail remains absent.
-            deadline = stop_at + .5
-            while not self.capture_all and self._observer.ledger.watermark < stop_at and self.clock() < deadline and not self._observer.error:
-                time.sleep(.005)
             self._flush_pending(through=stop_at)
         except Exception as exc:
             self._failed(stage, exc)
@@ -873,8 +806,6 @@ class WindowsInputSource:
                 self.user.DestroyWindow(hwnd)
             if registered:
                 self.user.UnregisterClassW(class_name, instance)
-            if process_handle:
-                self.kernel.CloseHandle(process_handle)
             if acquired:
                 _SOURCE_LOCK.release()
             self._ready.set()

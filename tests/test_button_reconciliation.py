@@ -70,9 +70,8 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIn(('keyboard', 'W'), tracker.active)
 
     def test_background_capture_reconciles_but_queued_raw_messages_take_priority(self):
-        source = WindowsInputSource(None, None, clock=lambda: 101., capture_all=True)
+        source = WindowsInputSource(None, None, clock=lambda: 101.)
         source._capture_started = 100.
-        source._foreground = lambda: False
         calls = []
         source._button_probe = SimpleNamespace(available=lambda: calls.append(1) or True, raised_foreground=lambda: False)
         source.user = SimpleNamespace(GetAsyncKeyState=lambda vk: 0)
@@ -93,7 +92,7 @@ class ReconciliationTests(unittest.TestCase):
         source = Source()
         with TemporaryDirectory() as folder:
             recorder = InputRecorder(folder, lambda: source, clock=lambda: clock.value,
-                                     recording_scope='all', flush_interval=60)
+                                     flush_interval=60)
             recorder.start(origin=100.)
             try:
                 tracker = ButtonStateReconciler()
@@ -118,7 +117,7 @@ class ReconciliationTests(unittest.TestCase):
 class StartupStateTests(unittest.TestCase):
     def source(self):
         clock = SimpleNamespace(value=100.)
-        source = WindowsInputSource(None, None, clock=lambda: clock.value, capture_all=True)
+        source = WindowsInputSource(None, None, clock=lambda: clock.value)
         source._capture_started = 100.
         source.user = SimpleNamespace(GetAsyncKeyState=Mock(side_effect=lambda vk: 0x8000 if vk == 0x73 else 0))
         source._button_probe = SimpleNamespace(available=lambda: True, raised_foreground=lambda: False)

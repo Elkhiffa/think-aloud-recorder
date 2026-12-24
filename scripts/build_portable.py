@@ -29,7 +29,7 @@ ROOT_FILES = (
     'app.py', 'app_paths.py', 'desktop_service.py', 'device_inventory.py', 'hotword_files.py', 'hotword_ui.py',
     'model_manager.py', 'model-manifest.json', 'ocr_component.py', 'docs/ocr-component.json', 'skill_install.py', 'media_runtime.py', 'portable_check.py', 'portable_config.py',
     'portable_entry.py', 'processing_worker.py', 'processing.py', 'qwen_transcription.py',
-    'recorder.py', 'window_manager.py', 'review_runtime.py', 'scel_to_text.py', 'secret_store.py',
+    'recorder.py', 'window_manager.py', 'capture_picker.py', 'review_runtime.py', 'scel_to_text.py', 'secret_store.py',
     'transcription_runtime.py', 'speaker_roles.py', 'microphone_monitor.py', 'agent_protocol.py', 'event_edits.py', 'agent_cli.py',
     'visual_nodes.py', 'visual_change.py', 'visual_evidence.py', 'visual_compare.py', 'player.html', 'requirements-lock.txt',
     'issue_registry.py', 'game_catalog.py', 'context_track.py', 'layout_common.py', 'layout_yanyun.py',

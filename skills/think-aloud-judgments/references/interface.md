@@ -11,6 +11,8 @@
 "$PY" -B -X utf8 agent_cli.py evidence "$SESSION"                      # 全场原话、说话人、时长、revision
 "$PY" -B -X utf8 agent_cli.py evidence "$SESSION" --start 120 --end 300 # 区间原话 + 原始操作记录（最多 10 分钟）
 "$PY" -B -X utf8 agent_cli.py inputs-summary "$SESSION" --start 120 --end 300  # 操作区段：同一按键或摇杆的连续操作合并，带首尾操作编号
+"$PY" -B -X utf8 agent_cli.py game-windows "$SESSION"  # 到过前台的窗口、各自的前台秒数、现在算不算游戏
+"$PY" -B -X utf8 agent_cli.py game-windows "$SESSION" --set "<exe>" "<window_class>"  # 改哪些窗口算游戏；可重复写，给出的就是全部
 "$PY" -B -X utf8 agent_cli.py quote-words "$SESSION" --ref t000040      # 一条原话的逐词时间
 "$PY" -B -X utf8 agent_cli.py context-read "$SESSION" --start 300 --end 420 --compact  # 情景文字，合并相邻相同标题
 "$PY" -B -X utf8 agent_cli.py context-read "$SESSION" --start 330 --end 345            # 不合并，含每帧全部文字和坐标

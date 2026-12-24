@@ -1,7 +1,13 @@
 """place_videos: operation clips go into a team table as file cards, one verified cell at a time."""
 import importlib.util
+from contextlib import redirect_stdout
+import io
+import json
 from pathlib import Path
+import sys
+import tempfile
 import unittest
+from unittest import mock
 
 path = Path(__file__).resolve().parents[1] / 'skills/think-aloud-export/scripts/place_videos.py'
 spec = importlib.util.spec_from_file_location('place_videos', path)
@@ -48,6 +54,131 @@ class PlaceVideosTests(unittest.TestCase):
         self.assertIn('page.goto', first)
         self.assertNotIn('page.goto', later)
         self.assertIn(r'D:\\v\\a.mp4', first)
+
+
+class FakeSheet:
+    """The sheet and ego, without a browser: a drop lands after `delay` seconds in the cell the plan says, or nowhere."""
+
+    def __init__(self, landing):
+        self.landing = landing  # name -> list of (delay or None, (row, col) or None) per drop
+        self.clock, self.pending, self.cells, self.drops = 0, [], [], []
+
+    def drop(self, item, fresh):
+        self.drops.append((item['name'], fresh))
+        delay, where = self.landing[item['name']].pop(0)
+        if delay is not None:
+            self.pending.append((self.clock + delay, item['name'], where or (item['row'], item['col'])))
+        return ''
+
+    def wait(self, seconds):
+        self.clock += seconds
+
+    def read(self):
+        for due, name, (row, col) in [p for p in self.pending if p[0] <= self.clock]:
+            self.cells.append(card(row, col, name))
+        self.pending = [p for p in self.pending if p[0] > self.clock]
+        return list(self.cells)
+
+
+def jobs_named(*rows):
+    return [dict(row=row, col=5, file=f'{row}.mp4', name=place.video_name(number)) for number, row in enumerate(rows, 1)]
+
+
+def run(sheet, items):
+    return place.place_all(items, items, sheet.drop, sheet.read, sheet.wait)
+
+
+class PlaceAllTests(unittest.TestCase):
+    def test_a_video_that_wont_land_is_retried_once_and_the_rest_still_go_in(self):
+        """触发路径：2 → export skill 跑 place_videos.py → 第 1 个视频两次拖入都没落下 → 不再整批停下，只把这一个交给用户 → 否则后面能放的都要设计师手动拖。"""
+        items = jobs_named(2, 3)
+        sheet = FakeSheet({items[0]['name']: [(None, None), (None, None)], items[1]['name']: [(5, None)]})
+        placed, failed, stopped, stray = run(sheet, items)
+        self.assertEqual([d for d in sheet.drops], [(items[0]['name'], True), (items[0]['name'], True), (items[1]['name'], True)])
+        self.assertEqual([p['name'] for p in placed], [items[1]['name']])
+        self.assertEqual([(f['row'], f['name']) for f in failed], [(3, items[0]['name'])])
+        self.assertIn('放了两次', failed[0]['reason'])
+        self.assertEqual((stopped, stray), (None, []))
+
+    def test_a_slow_first_upload_is_not_dropped_a_second_time(self):
+        """触发路径：2 → place_videos.py 放一个大视频 → 上传超过 90 秒、在重试前的等待里才落下 → 不再拖第二次 → 否则同一格出现两张卡片。"""
+        items = jobs_named(2)
+        sheet = FakeSheet({items[0]['name']: [(place.UPLOAD_SECONDS + 5, None)]})
+        placed, failed, stopped, stray = run(sheet, items)
+        self.assertEqual(len(sheet.drops), 1)
+        self.assertEqual(([p['name'] for p in placed], failed, stray), ([items[0]['name']], [], []))
+
+    def test_a_card_in_the_wrong_row_stops_the_batch(self):
+        """触发路径：2 → place_videos.py 在有隐藏行或合并格的表上按方向键选格 → 卡片落到别的行 → 不重试、剩下的不放并写明原因 → 否则后面每个视频都错一行。"""
+        items = jobs_named(2, 3, 4)
+        sheet = FakeSheet({items[0]['name']: [(3, (3, 5))], items[1]['name']: [], items[2]['name']: []})
+        placed, failed, stopped, stray = run(sheet, items)
+        self.assertEqual(len(sheet.drops), 1)
+        self.assertEqual(placed, [])
+        self.assertEqual([f['row'] for f in failed], [3, 4, 5])
+        self.assertIn('落错了格子', stopped)
+        self.assertTrue(all(f['reason'] == stopped for f in failed))
+        self.assertEqual(stray, [dict(row=4, col=6, name=items[0]['name'], target_row=3)])
+
+    def test_two_failures_in_a_row_stop_trying_the_rest(self):
+        """触发路径：2 → place_videos.py 运行中 POPO 登录过期 → 拖入都不生效 → 连续两个重试后没放上就不再逐个试，剩下的列出原因 → 否则每个视频空等三分多钟。"""
+        items = jobs_named(2, 3, 4)
+        never = [(None, None), (None, None)]
+        sheet = FakeSheet({items[0]['name']: list(never), items[1]['name']: list(never), items[2]['name']: []})
+        placed, failed, stopped, stray = run(sheet, items)
+        self.assertEqual(len(sheet.drops), 4)
+        self.assertEqual([f['row'] for f in failed], [3, 4, 5])
+        self.assertIn('连续 2 个', stopped)
+        self.assertEqual(failed[2]['reason'], stopped)
+
+    def test_an_unreadable_sheet_lists_the_rest_with_the_reason(self):
+        """触发路径：2 → place_videos.py 放到一半 popo-cli 连续报错 → 表格读不了 → 剩下的列为没放上并写明原因，已放上的照常汇报 → 否则脚本直接退出，连放上了哪些都不知道。"""
+        items = jobs_named(2, 3)
+        sheet = FakeSheet({items[0]['name']: [(3, None)], items[1]['name']: [(3, None)]})
+        reads = []
+
+        def read():
+            reads.append(1)
+            if len(reads) > 2:
+                raise place.Unavailable('表格读不了：popo-cli 失败')
+            return sheet.read()
+        placed, failed, stopped, stray = place.place_all(items, items, sheet.drop, read, sheet.wait)
+        self.assertEqual([p['name'] for p in placed], [items[0]['name']])
+        self.assertEqual([(f['row'], f['reason']) for f in failed], [(4, '表格读不了：popo-cli 失败')])
+        self.assertEqual(stopped, '表格读不了：popo-cli 失败')
+
+    def test_a_card_that_lands_after_giving_up_counts_as_placed(self):
+        """触发路径：2 → place_videos.py 放一个视频，两次都超时 → 第二次的上传在放下一个时才落进目标格 → 最后回读一遍改记为放上 → 否则汇报让用户去拖一个已经在表里的视频。"""
+        items = jobs_named(2, 3)
+        sheet = FakeSheet({items[0]['name']: [(None, None), (place.UPLOAD_SECONDS + 20, None)], items[1]['name']: [(30, None)]})
+        placed, failed, stopped, stray = run(sheet, items)
+        self.assertEqual(sorted(p['name'] for p in placed), [items[0]['name'], items[1]['name']])
+        self.assertEqual((failed, stopped, stray), ([], None, []))
+
+    def test_ego_that_cannot_start_is_reported_as_unavailable(self):
+        """触发路径：5 → place_videos.py 找到的 ego-browser 已被卸载或被杀软拦下 → 启动报 OSError → 当作环境不可用，剩下的列出原因 → 否则脚本崩溃、不输出结果。"""
+        with tempfile.TemporaryDirectory() as folder:
+            drop = place.ego_drop(str(Path(folder) / 'no-such-ego.exe'), 'https://x', Path(folder), Path(folder) / 'place-round.mjs')
+            with self.assertRaises(place.Unavailable):
+                drop(dict(row=1, col=1, name='操作记录录屏01.mp4'), True)
+
+    def test_without_ego_every_video_is_numbered_and_listed_for_the_user(self):
+        """触发路径：2 → 在没装 ego 的 agent 里跑 place_videos.py → 找不到 ego-browser → 视频照样按编号存好，全部列为没放上、写明原因 → 否则用户不知道该拖哪个文件。"""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            for name in ('a.mp4', 'b.mp4'):
+                (base / name).write_bytes(b'x')
+            videos = base / 'videos.json'
+            videos.write_text(json.dumps([dict(row=2, col=5, file=str(base / 'a.mp4')), dict(row=3, col=5, file=str(base / 'b.mp4'))]), encoding='utf-8')
+            out = io.StringIO()
+            argv = ['place_videos.py', str(videos), '--doc', 'd' * 32, '--work', str(base / 'work')]
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(place, 'read_cells', return_value=[]), \
+                    mock.patch.object(place.shutil, 'which', return_value=None), redirect_stdout(out):
+                place.main()
+            report = json.loads(out.getvalue())
+            self.assertEqual(sorted(p.name for p in (base / 'work' / 'videos').iterdir()), ['操作记录录屏01.mp4', '操作记录录屏02.mp4'])
+        self.assertEqual([(f['row'], f['name'], f['reason']) for f in report['failed']], [(3, '操作记录录屏01.mp4', '没有 ego 浏览器'), (4, '操作记录录屏02.mp4', '没有 ego 浏览器')])
+        self.assertEqual((report['placed'], report['stopped'], report['stray']), ([], '没有 ego 浏览器', []))
 
 
 if __name__ == '__main__':

@@ -1,10 +1,13 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock
 
-from desk_runtime import DeskAPI
+from desk_runtime import ClipboardFollower, DeskAPI
 
 
 class DeskOpenReviewTests(unittest.TestCase):
@@ -69,6 +72,84 @@ class DeskInsightLinkTests(unittest.TestCase):
             desk.focus = ('s1', 'i1', 'TA-01')
             self.assertEqual(desk.take_focus(), {'ok': True, 'data': ['s1', 'i1', 'TA-01']})
             self.assertEqual(desk.take_focus()['data'], None, 'taken once')
+
+
+class DeskLocateTests(unittest.TestCase):
+    def desk(self, duration=3600):
+        desk = object.__new__(DeskAPI)
+        desk._service = MagicMock()
+        desk._service.review_at.return_value = {'ok': True, 'data': {'ready': True}}
+        sessions = {'20261015-232744-822945': SimpleNamespace(meta=dict(media=dict(duration=duration)))}
+        def session(ident):
+            if ident not in sessions:
+                raise ValueError('场次不存在、编号重复或不属于当前资料库。')
+            return sessions[ident]
+        desk._service._session.side_effect = session
+        return desk
+
+    def test_a_pasted_code_opens_review_at_its_moment(self):
+        """触发路径：1 → 设计师在场次库按 Ctrl+G 粘贴草稿表“核对”格的定位码回车 → 打开那一场回看并跳到那一秒。"""
+        desk = self.desk()
+        self.assertTrue(desk.locate(' "TA:20261015-232744-822945@1118.5"\n')['ok'])
+        desk._service.review_at.assert_called_once_with('20261015-232744-822945', 1118.5, locate=True)
+
+    def test_a_code_that_cannot_open_says_why_and_opens_nothing(self):
+        """触发路径：1 → 粘贴了别的游戏的码、写错的码或超出时长的码 → 不说清原因，设计师不知道该切游戏还是表写错了。"""
+        desk = self.desk(duration=600)
+        for code, reason in (('TA:other-game@10', '当前游戏的资料库里没有场次 other-game'), ('hello', '这不是定位码'),
+                             ('TA:20261015-232744-822945@1118', '超出了这一场的长度（10 分 0 秒）')):
+            response = desk.locate(code)
+            self.assertFalse(response['ok'], code)
+            self.assertIn(reason, response['error'])
+        desk._service.review_at.assert_not_called()
+
+    def test_ctrl_g_prefill_hands_over_only_a_code(self):
+        """触发路径：1 → 按 Ctrl+G 时剪贴板里是别的内容（聊天记录、密码等）→ 不能把它交给页面。"""
+        desk = self.desk()
+        for text, expected in (('TA:s1@3', 'TA:s1@3'), ('一段私人聊天', None), (None, None)):
+            desk._read_clipboard = lambda last=None, text=text: (1, text)
+            self.assertEqual(desk.clipboard_code(), {'ok': True, 'data': expected})
+
+
+class ClipboardFollowerTests(unittest.TestCase):
+    def test_follow_opens_each_newly_copied_code_once_and_ignores_other_text(self):
+        """触发路径：1 → 打开跟随剪贴板后在 POPO 表里逐格复制定位码 → 每个新码跳一次，重复的码和别的文字不跳。"""
+        clipboard = [0, 'TA:s1@1']  # sequence, text
+        reader = lambda last=None: (clipboard[0], None if clipboard[0] == last else clipboard[1])
+        opened, done = [], threading.Event()
+        def jump(code):
+            opened.append(code)
+            if code == 'TA:s1@9':
+                done.set()
+            return {'ok': code != 'TA:gone@2', 'error': '' if code != 'TA:gone@2' else '当前游戏的资料库里没有场次 gone。'}
+        follower = ClipboardFollower(jump, reader, interval=.01)
+        self.assertFalse(follower.state()['on'], 'off until turned on')
+        follower.start()
+        self.addCleanup(follower.stop)
+        for text in ('TA:s1@5', 'TA:s1@5', '别的文字', 'TA:gone@2', 'TA:s1@9'):
+            clipboard[:] = [clipboard[0] + 1, text]
+            time.sleep(.08)
+        self.assertTrue(done.wait(2))
+        self.assertEqual(opened, ['TA:s1@5', 'TA:gone@2', 'TA:s1@9'], 'what was there before following started does not count')
+        state = follower.state()
+        self.assertEqual((state['on'], state['events'], state['last']['ok']), (True, 3, True))
+        follower.stop()
+        time.sleep(.05)
+        clipboard[:] = [clipboard[0] + 1, 'TA:s1@11']
+        time.sleep(.08)
+        self.assertNotIn('TA:s1@11', opened, 'off means off')
+        self.assertFalse(follower.state()['on'])
+
+    def test_follow_is_toggled_from_the_window_and_ends_when_it_closes(self):
+        """触发路径：1 → 场次库里勾选跟随剪贴板后关掉窗口 → 窗口关了还在后台跳转就看不见、关不掉。"""
+        desk = object.__new__(DeskAPI)
+        desk._service = MagicMock()
+        desk._read_clipboard = lambda last=None: (1, None)
+        self.assertEqual(desk.follow_state()['data']['on'], False)
+        self.assertTrue(desk.set_follow(True)['data']['on'])
+        self.assertFalse(desk.set_follow('yes')['ok'])
+        desk._window_closed()
+        self.assertFalse(desk.follow_state()['data']['on'])
 
 
 class DeskLayoutTests(unittest.TestCase):

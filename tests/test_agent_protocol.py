@@ -273,6 +273,29 @@ class AgentProtocolTests(unittest.TestCase):
         recorder.write(self.folder/'录像.whisper.json',dict(segments=[dict(start=0,end=99,text='invalid')]))
         with self.assertRaises(ValueError):agent.publish_ready(self.folder)
 
+    def test_transcription_status_tells_an_agent_whether_to_wait(self):
+        """触发路径：2 → 设计师录完就把跑测直出指令贴给 agent → agent 反复运行 transcription-status 等转写 → 转写失败或根本没排队时 → 不分得出就会一直空等。"""
+        status=lambda:agent_cli.transcription_status(self.folder)
+        self.assertEqual({k:v for k,v in status().items() if k!='error'},
+                         dict(session_id='fixture',state='ready',published=True,preprocessing='none'))
+        update_metadata(self.folder,dict(state='保存中'))
+        self.assertEqual(status()['state'],'recording')
+        update_metadata(self.folder,dict(state='转写中',transcription_state='pending'))
+        self.assertEqual((status()['state'],status()['published']),('pending',False))
+        update_metadata(self.folder,dict(state='待整理',transcription_state='pending',background_processing=False))
+        self.assertEqual(status()['state'],'not_started','recorded only, never queued: it will not finish by waiting')
+        update_metadata(self.folder,dict(background_processing={'id':'queued-behind-another','state':'queued'}))
+        self.assertEqual(status()['state'],'pending','queued behind another session: keep waiting')
+        update_metadata(self.folder,dict(background_processing=None))
+        update_metadata(self.folder,dict(state='失败',transcription_state='failed',error='合成测试：云端转写失败。'))
+        self.assertEqual((status()['state'],status()['error']),('failed','合成测试：云端转写失败。'))
+        before=sorted(p.name for p in self.folder.iterdir())
+        output=subprocess.run([sys.executable,'-B','-X','utf8',str(Path(agent_cli.__file__)),'transcription-status',str(self.folder)],
+                              capture_output=True,encoding='utf-8',timeout=60,creationflags=recorder.HIDDEN)
+        self.assertEqual(output.returncode,0,output.stderr)
+        self.assertEqual(json.loads(output.stdout)['data']['state'],'failed')
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()),before,'read-only')
+
     def test_evidence_aligns_inputs_preserves_speaker_identity_and_original_text(self):
         value=agent.evidence(self.folder,2,4)
         self.assertEqual(value['inputs']['intervals'][0]['start'],3)
@@ -744,13 +767,6 @@ class AgentProtocolTests(unittest.TestCase):
         for value in tests:
             with self.assertRaises(ValueError):agent.validate_result(self.folder,value)
         self.assertFalse((self.folder/agent.RESULT).exists())
-
-    def test_revoked_inputs_are_not_valid_evidence(self):
-        # Use the capture writer's actual marker schema.
-        from input_capture import _record_revocation
-        _record_revocation(self.folder/'input-events.revocation.json',1)
-        self.manifest=agent.publish_ready(self.folder)
-        with self.assertRaises(ValueError):agent.validate_result(self.folder,self.candidate())
 
     def test_failed_preprocessing_does_not_fail_or_hide_video_and_can_retry(self):
         job=agent.claim(self.folder,'worker')

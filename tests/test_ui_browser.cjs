@@ -42,7 +42,7 @@ const importedFiles = [
   { id: 'synthetic-characters', name: '示例角色词库.scel', words: ['测试角色', '交互入口'] },
 ];
 const referenceVocabulary = { id: 'synthetic-reference', name: '示例交互术语.txt', words: ['交互入口', '确认反馈'] };
-const GAME_PAYLOAD_KEYS = ['name', 'game', 'window', 'vault', 'hotword_manual', 'game_hotword_files', 'expected_vocabulary_revision', 'confirmed_vault'];
+const GAME_PAYLOAD_KEYS = ['name', 'game', 'window', 'vault', 'hotword_manual', 'game_hotword_files', 'expected_vocabulary_revision', 'confirmed_vault', 'playtest_of', 'playtest_target'];
 const GENERAL_PAYLOAD_KEYS = ['source', 'monitor', 'mic', 'preset', 'language', 'transcription_provider', 'record_inputs', 'general_hotword_files', 'expected_vocabulary_revision', 'library_root'];
 
 function snapshot(overrides = {}) {
@@ -55,8 +55,8 @@ function snapshot(overrides = {}) {
       hotword_manual: '', transcription_provider: 'qwen', configured: true,
     },
     presets: [
-      { id: 'synthetic-one', name: '示例游戏 · 合成测试', vault: 'D:\\synthetic-only\\think-aloud-database' },
-      { id: 'synthetic-two', name: '另一个示例游戏', vault: 'D:\\synthetic-only\\another-game' },
+      { id: 'synthetic-one', name: '示例游戏 · 合成测试', game: '示例游戏 · 合成测试', vault: 'D:\\synthetic-only\\think-aloud-database' },
+      { id: 'synthetic-two', name: '另一个示例游戏', game: '另一个示例游戏', vault: 'D:\\synthetic-only\\another-game' },
     ],
     active_preset_id: 'synthetic-one',
     default_hotword_files: [bundledVocabulary],
@@ -224,6 +224,11 @@ async function bridge(page, state = snapshot()) {
         if (fixture.refreshSnapshot) Object.assign(fixture.snapshot, JSON.parse(JSON.stringify(fixture.refreshSnapshot)));
         fixture.snapshot.device_refresh = { id, state: 'succeeded' };
         return { ok: true, accepted: true, data: { refresh_id: id } };
+      }
+      if (method === 'open_capture_picker') return { ok: true, data: { opened: true } };
+      if (method === 'capture_pictures') {
+        const picture = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="150"><rect width="240" height="150" fill="#6a8f6b"/><text x="12" y="80" fill="#fff" font-size="18">synthetic picture</text></svg>');
+        return { ok: true, data: { pictures: (fixture.snapshot.devices?.[args[0]] || []).map(item => ({ ...item, picture })) } };
       }
       if (method === 'refresh_device_inventory') {
         const id=`fixture-inventory-${fixture.refreshSequence++}`;
@@ -612,6 +617,26 @@ async function homeChecks(context, origin) {
       await screen(page, 'home-last-handoff-720x520');
     } finally { await patchSnapshot(page, { sessions: base, background_jobs: snapshot().background_jobs }); }
   });
+  await pageCheck(page, '跑测直出 can be copied while the last session transcribes, straight to the clipboard', async () => {
+    // Trigger path 1: right after recording, the designer copies one instruction for the agent and leaves.
+    const base = snapshot().sessions;
+    try {
+      await patchSnapshot(page, { sessions: [{ ...base[0], state: '转写中' }, ...base.slice(1)] });
+      await pollNow(page);
+      await page.waitForFunction(() => document.querySelector('[data-copy-direct]') && !document.querySelector('[data-copy-handoff]'), null, { timeout: 8000 });
+      assert.deepEqual(await page.locator('#lastSession .steps li').allInnerTexts(), ['已保存', '转写中', '待整理'], 'the organizing hand-off still waits for the transcript');
+      await assertInsideViewport(page, '[data-copy-direct]');
+      await screen(page, 'home-last-direct-720x520');
+      await page.evaluate(() => navigator.clipboard.writeText(''));
+      await page.locator('[data-copy-direct]').click();
+      await page.waitForFunction(async () => (await navigator.clipboard.readText()).length > 0);
+      assert.equal(await page.locator('#actionDialog').evaluate(n => n.open), false, 'no dialog stands between the click and the copy');
+      const copied = await page.evaluate(() => navigator.clipboard.readText());
+      assert.match(copied, /transcription-status "D:\\synthetic-only\\think-aloud-database\\synthetic-session-0"/);
+      assert.doesNotMatch(copied, /公共表链接/);
+      assert.match(copied, /think-aloud-judgments[\s\S]*think-aloud-export[\s\S]*不要问我/);
+    } finally { await patchSnapshot(page, { sessions: base }); }
+  });
   await pageCheck(page, 'all-sessions and insight cards open the desk window on the matching tab', async () => {
     assert.equal(await page.locator('#footDesk').isVisible(), false, 'without an alert the cards are the way in');
     await page.locator('#openLibrary').click(); await page.locator('#openInsight').click();
@@ -942,8 +967,9 @@ async function settingsChecks(context, origin) {
     const p = await mainPage(context, origin, state);
     try {
       await openSettings(p, 'game');
-      assert.equal(await p.locator('#target').isVisible(), false, 'the game page offers no display choice');
+      assert.equal(await p.locator('#targetCards [data-pick]').isVisible(), true, 'the window that counts as the game is still chosen here');
       assert.equal(await p.locator('#targetMonitorNote').isVisible(), true);
+      await screen(p, 'settings-game-whole-display-720x520');
       assert.equal(await p.locator('#refreshDevices').isVisible(), true);
       await closeSheet(p); await openSettings(p, 'general');
       assert.equal(await p.locator('#monitor').isVisible(), true);
@@ -1009,6 +1035,39 @@ async function newGameChecks(context, origin) {
     assert.deepEqual(Object.keys(saved.args[0]).filter(key => !GAME_PAYLOAD_KEYS.includes(key)), [], JSON.stringify(saved.args[0]));
     assert.equal(saved.args[0].vault, 'D:\\synthetic-only\\chosen-folder');
     assert.equal((await calls(page, 'save_cloud_key')).length, 0);
+  });
+  await pageCheck(page, 'a playtest game takes an existing game name, its own folder and a target', async () => {
+    await clickGame(page, '[data-game-add]'); await sheet(page).waitFor({ state: 'visible' });
+    for (const field of ['game-playtest-of', 'game-playtest-target']) assert.equal(await page.locator(`[data-in="${field}"]`).isVisible(), false, field);
+    await page.locator('#playtestOn').check();
+    for (const field of ['game-name', 'game-vocab', 'game-manual']) assert.equal(await page.locator(`[data-in="${field}"]`).isVisible(), false, field);
+    assert.equal(await page.locator('#playtestOf').inputValue(), '示例游戏 · 合成测试', 'the first existing game is proposed');
+    assert.deepEqual(await page.locator('#playtestOf option').allInnerTexts(), ['示例游戏 · 合成测试', '另一个示例游戏']);
+    await page.locator('#playtestTarget').fill('合成跑测目标'); await page.locator('#target').selectOption('synthetic-window');
+    await screen(page, 'new-game-playtest-720x520');
+    await page.locator('#wizardNext').click();
+    assert.equal(await page.locator('#vault').inputValue(), 'D:\\synthetic-only\\示例游戏 · 合成测试 跑测验收', 'a folder of its own, not the base game folder');
+    await page.locator('#wizardNext').click(); await sheet(page).waitFor({ state: 'hidden' });
+    const saved = (await calls(page, 'save_preset')).at(-1).args[0];
+    assert.deepEqual([saved.game, saved.playtest_of, saved.playtest_target], ['示例游戏 · 合成测试', '示例游戏 · 合成测试', '合成跑测目标']);
+    await clickGame(page, '[data-game-add]'); await sheet(page).waitFor({ state: 'visible' });
+    await page.locator('#playtestOn').check(); await page.locator('#playtestOn').uncheck();
+    assert.equal(await page.locator('[data-in="game-name"]').isVisible(), true); assert.equal(await page.locator('#game').inputValue(), '');
+    assert.equal(await page.evaluate(() => store.draft.playtest_of), '');
+    await page.locator('#wizardCancel').click(); await sheet(page).waitFor({ state: 'hidden' });
+  });
+  await pageCheck(page, 'the game window is chosen in a window of its own and shown here as one picture', async () => {
+    await clickGame(page, '[data-game-add]'); await sheet(page).waitFor({ state: 'visible' });
+    await page.locator('#targetCards [data-pick]').click();
+    assert.deepEqual((await calls(page, 'open_capture_picker')).at(-1).args, ['window', '']);
+    // The chooser read the windows a moment later: the title moved on, class and program did not.
+    const listed = await page.evaluate(() => store.snapshot.devices.window[0].itemValue);
+    await page.evaluate(value => window.capturePicked('window', value), listed);
+    assert.equal(await page.evaluate(() => store.draft.window), listed);
+    await page.locator('#targetCards .window-card img').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#targetCards .window-card').count(), 1);
+    await screen(page, 'new-game-window-cards-720x520');
+    await page.locator('#wizardCancel').click(); await sheet(page).waitFor({ state: 'hidden' });
   });
   await page.close();
 }
@@ -1344,8 +1403,8 @@ const deskOverview = { vault: '合成资料库', reports: [{ name: 'r.md', modif
   issues: [{ id: 'TA-01', title: '目标明确仍有摩擦', description: '合成议题', status: 'confirmed', support: [{ session_id: 'd1', instance_id: 'i1', reason: '合成理由' }], counter: [], children: [] }], bug_unorganized: [] };
 async function deskPage(context, origin, desk = deskState(), viewport = { width: 1240, height: 900 }, layout = {}, url = '/ui/desk.html') {
   const page = await context.newPage(); await page.setViewportSize(viewport);
-  await page.addInitScript(({ desk, details, overview, layout }) => {
-    const f = window.__deskFixture = { desk, details, overview, layout, calls: [], reads: 0 };
+  await page.addInitScript(({ desk, details, overview, layout, fronts }) => {
+    const f = window.__deskFixture = { desk, details, overview, layout, fronts, calls: [], reads: 0 };
     const copy = value => JSON.parse(JSON.stringify(value)), ok = data => ({ ok: true, data });
     window.pywebview = { api: new Proxy({}, { get: (_, method) => async (...args) => {
       if (method === 'desk_state') { f.reads++; return ok(copy(f.desk)); }
@@ -1355,15 +1414,24 @@ async function deskPage(context, origin, desk = deskState(), viewport = { width:
       if (method === 'win_set_frame_color' || method === 'ready') return ok({});
       if (method === 'get_layout') return ok(copy(f.layout));
       if (method === 'take_focus') { const focus = f.focus || null; f.focus = null; return ok(focus); }
+      if (method === 'front_windows') return ok({ windows: copy(f.fronts[args[0]] || []) });
+      if (method === 'follow_state') return ok(copy(f.follow || { on: false, events: 0, last: null }));
       f.calls.push({ method, args });
+      if (method === 'clipboard_code') return ok(f.clipboardCode || null);
+      if (method === 'set_follow') { f.follow = { on: args[0], events: f.follow?.events || 0, last: f.follow?.last || null }; return ok(copy(f.follow)); }
+      if (method === 'locate') return /^TA:d\d@\d+(\.\d+)?$/.test(args[0]) ? ok({ ready: true }) : { ok: false, error: '合成测试：这不是定位码。' };
       if (method === 'save_layout') { f.layout[args[0]] = args[1]; return ok(null); }
       if (method === 'session_detail') return f.details[args[0]] ? ok(copy(f.details[args[0]])) : { ok: false, error: '合成测试：没有这一场的整理结果。' };
       if (method === 'rename_session') { f.desk.sessions.find(row => row.id === args[0]).session_name = args[1]; return ok({}); }
+      if (method === 'set_game_windows') { const rows = f.fronts[args[0]] || []; rows.forEach(row => { row.game = args[1].some(item => item[0] === row.exe && item[1] === row.window_class); }); return ok({ windows: copy(rows) }); }
       if (method === 'set_acceptance') { const row = f.desk.sessions.find(item => item.id === args[0]); row.acceptance = args[1]; row.acceptance_target = args[1] ? args[2] : ''; return ok({ acceptance: args[1], acceptance_target: row.acceptance_target }); }
       if (['review_session', 'process_session', 'package_session', 'open_folder', 'open_raw', 'recover_cloud_task', 'open_review', 'show_in_insight', 'win_minimize', 'win_toggle_maximize', 'win_close'].includes(method)) return ok({});
       throw new Error('Synthetic desk harness did not authorize native action: ' + String(method));
     } }) };
-  }, { desk, details: deskDetails, overview: deskOverview, layout });
+  }, { desk, details: deskDetails, overview: deskOverview, layout, fronts: { d1: [
+    { exe: 'Game.exe', window_class: 'GameWindow', title: '燕云十六声 [合成]', seconds: 2710, game: true },
+    { exe: 'Game.exe', window_class: 'ConsoleWindowClass', title: '合成控制台', seconds: 312, game: false },
+    { exe: 'popo.exe', window_class: 'Qt5QWindowIcon', title: '合成聊天窗口', seconds: 95, game: false }] } });
   await page.goto(origin + url);
   if (url === '/ui/desk.html') await page.locator('#sessionScroll .srow').first().waitFor({ state: 'attached' });
   else await page.locator('#evidenceList .card').first().waitFor({ state: 'attached' });
@@ -1508,11 +1576,49 @@ async function deskChecks(context, origin) {
     assert.deepEqual((await deskCalls(page, 'session_detail')).at(-1), ['d2']);
     assert.equal(await page.locator('#sessionDetail h1').innerText(), '09:05 开始的记录', 'no 未命名 prefix');
     assert.match(await page.locator('#sessionDetail').innerText(), /合成测试：后台转写中。/);
-    assert.deepEqual(await deskEnabled(page), { review: true, handoff: true, rename: true, copy: true, more: true, folder: true, process: false, export: false, raw: true, recover: false });
+    assert.deepEqual(await deskEnabled(page), { review: true, handoff: true, direct: true, rename: true, copy: true, more: true, folder: true, process: false, export: false, raw: true, recover: false });
     await page.locator('[data-act="handoff"]').click(); await page.waitForFunction(() => document.querySelector('#deskToast').classList.contains('show'));
     const copied = await page.evaluate(() => navigator.clipboard.readText());
     assert.match(copied, /场次文件夹：D:\\synthetic-only\\think-aloud-database\\d2/); assert.match(copied, /只整理这一场/);
     await screen(page, 'desk-transcribing-1240x900');
+  });
+  await check('跑测直出 from the desk copies the session straight away; no direct copy for a failed session', async () => {
+    // Trigger path 1: the designer copies the one-stop instruction for a session still transcribing.
+    await page.evaluate(() => navigator.clipboard.writeText(''));
+    await page.locator('#sessionDetail [data-act="direct"]').click();
+    await page.waitForFunction(async () => (await navigator.clipboard.readText()).length > 0);
+    assert.equal(await page.locator('#deskDialog').evaluate(n => n.open), false, 'no dialog stands between the click and the copy');
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    // The fixture's session folders sit directly in the library (no 场次 level), so 资料库 is only checked to be there.
+    assert.match(copied, /场次编号：d2\r?\n场次文件夹：D:\\synthetic-only\\think-aloud-database\\d2\r?\n资料库：[^\r\n]+\r?\n/);
+    assert.doesNotMatch(copied, /公共表链接/);
+    assert.match(copied, /transcription-status "D:\\synthetic-only\\think-aloud-database\\d2"/);
+  });
+  await check('定位: Ctrl+G opens the box prefilled from the clipboard; Enter opens review; 跟随剪贴板 shows when on', async () => {
+    // Trigger path 1: the designer checks a row of the draft sheet and pastes its 核对 code into the app.
+    await page.evaluate(() => { window.__deskFixture.clipboardCode = 'TA:d1@95.5'; });
+    await page.locator('#sessionScroll').click({ position: { x: 4, y: 4 } });
+    await page.keyboard.press('Control+g');
+    await page.locator('#locateMenu').waitFor();
+    await page.waitForFunction(() => document.querySelector('#locateInput').value === 'TA:d1@95.5');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'locateInput');
+    await screen(page, 'desk-locate-1240x900');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#locateMenu').classList.contains('hidden'));
+    assert.deepEqual((await deskCalls(page, 'locate')).at(-1), ['TA:d1@95.5']);
+    await page.locator('#locateToggle').click(); await page.locator('#locateInput').fill('不是定位码'); await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#deskToast').textContent.includes('这不是定位码'));
+    assert.equal(await page.locator('#locateMenu').isVisible(), true, 'a bad code keeps the box open');
+    assert.equal(await page.locator('#locateToggle').innerText(), '定位');
+    await page.locator('#followClipboard').check();
+    await page.waitForFunction(() => document.querySelector('#locateToggle').textContent === '定位 · 跟随剪贴板');
+    assert.deepEqual((await deskCalls(page, 'set_follow')).at(-1), [true]);
+    assert.equal(await page.locator('#locateToggle').evaluate(n => n.classList.contains('on')), true);
+    await screen(page, 'desk-follow-on-1240x900');
+    await page.locator('#followClipboard').uncheck();
+    await page.waitForFunction(() => document.querySelector('#locateToggle').textContent === '定位');
+    await page.keyboard.press('Escape'); await page.locator('#sessionScroll').click({ position: { x: 4, y: 4 } });
+    assert.equal(await page.locator('#locateMenu').isVisible(), false);
   });
   await check('a failed session without a playable recording cannot be reviewed; its other actions stay available', async () => {
     await page.locator('#sessionScroll [data-session="d3"]').click(); await page.waitForFunction(() => document.querySelector('#sessionDetail h1')?.textContent.includes('21:00'));
@@ -1535,6 +1641,24 @@ async function deskChecks(context, origin) {
     await page.locator('#sessionDetail [data-item="i2"] .fd-insight-link').click();
     assert.deepEqual((await deskCalls(page, 'show_in_insight')).at(-1), ['d1', 'i2', 'TA-01']);
     assert.equal((await deskCalls(page, 'open_review')).length, reviews, 'the link does not also open review');
+  });
+  await check('the game window of a whole-screen session is picked again from the windows that were in front', async () => {
+    // 触发路径：录的是整个屏幕、录前选错了游戏窗口；录完在场次库详情展开「游戏窗口」，改勾另一个窗口。
+    const fronts = page.locator('#sessionDetail .d-fronts');
+    await fronts.waitFor();
+    assert.equal((await fronts.locator('summary').innerText()).trim(), '游戏窗口：Game.exe');
+    assert.equal(await fronts.locator('label').first().isVisible(), false, 'folded until asked for');
+    await fronts.locator('summary').click();
+    assert.deepEqual(await fronts.locator('label .t').allInnerTexts(), ['在前台 45:10', '在前台 05:12', '在前台 01:35']);
+    await fronts.locator('input').nth(1).check();
+    await page.waitForFunction(() => window.__deskFixture.calls.some(call => call.method === 'set_game_windows'));
+    assert.deepEqual((await deskCalls(page, 'set_game_windows')).at(-1), ['d1', [['Game.exe', 'GameWindow'], ['Game.exe', 'ConsoleWindowClass']]]);
+    await page.waitForFunction(() => document.querySelectorAll('#sessionDetail .d-fronts input:checked').length === 2);
+    assert.equal(await page.locator('#sessionDetail .d-fronts').getAttribute('open') !== null, true, 'stays open after saving');
+    await screen(page, 'desk-game-windows-1240x900');
+    await page.locator('#sessionDetail .d-fronts input').nth(1).uncheck();
+    await page.waitForFunction(() => document.querySelectorAll('#sessionDetail .d-fronts input:checked').length === 1);
+    await page.locator('#sessionDetail .d-fronts summary').click();
   });
   await check('a session is marked as version acceptance with an optional target; the list marks it', async () => {
     // 触发路径：用户在场次库详情打开「版本验收」，填验收对象「新手引导」，回车保存；列表标题后出现「验收」。
@@ -1641,6 +1765,15 @@ async function reviewChecks(context, origin) {
     assert.equal(await page.locator('#follow').innerText(), '恢复跟随');
     assert.equal(await page.locator('#follow').getAttribute('aria-pressed'), 'false');
     await page.locator('#follow').click(); assert.equal(await page.locator('#follow').getAttribute('aria-pressed'), 'true');
+  });
+  await check('a 定位 code for the open session moves this review to its moment and resumes follow', async () => {
+    await page.locator('#lines').hover(); await page.mouse.wheel(0, 300);
+    await page.waitForFunction(() => document.querySelector('#follow').getAttribute('aria-pressed') === 'false');
+    await page.evaluate(() => window.reviewSeek(2.5));
+    await page.waitForFunction(() => Math.abs(document.querySelector('video').currentTime - 2.5) < 0.6);
+    await page.evaluate(() => { window.reviewPlayer.pause(); });
+    assert.equal(await page.locator('#follow').getAttribute('aria-pressed'), 'true');
+    return { time: await page.evaluate(() => document.querySelector('video').currentTime) };
   });
   await check('playing a quote marks its original words with a timestamp divider', async () => {
     await page.locator('#lines').evaluate(node => { node.scrollTop = 0; });

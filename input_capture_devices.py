@@ -58,10 +58,10 @@ class SDLControllers:
     """Called entirely on the Windows source thread that initialized SDL."""
     FLAGS = 0x2000 | 0x4000  # SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS
 
-    def __init__(self, path, emit, clock, foreground=lambda: True):
+    def __init__(self, path, emit, clock):
         self.emit, self.clock = emit, clock
-        self.foreground = foreground
         self.controllers = {}
+        self.unopened = set()
         self.dll = C.CDLL(str(path))
         specs = {
             'SDL_SetHint': ([C.c_char_p, C.c_char_p], C.c_int),
@@ -73,6 +73,7 @@ class SDLControllers:
             'SDL_GameControllerClose': ([C.c_void_p], None),
             'SDL_GameControllerGetJoystick': ([C.c_void_p], C.c_void_p),
             'SDL_JoystickInstanceID': ([C.c_void_p], C.c_int32),
+            'SDL_JoystickGetDeviceInstanceID': ([C.c_int], C.c_int32),
             'SDL_GameControllerGetType': ([C.c_void_p], C.c_int),
             'SDL_GameControllerGetAxis': ([C.c_void_p, C.c_int], C.c_int16),
             'SDL_GameControllerGetButton': ([C.c_void_p, C.c_int], C.c_uint8),
@@ -88,7 +89,7 @@ class SDLControllers:
         # for Xbox-compatible pads instead of the hybrid Raw Input backend:
         # missing HID reports there can leave only its separately polled
         # triggers, while all buttons and sticks silently stay at rest.
-        # Keyboard/mouse Raw Input and the per-event foreground gate are separate.
+        # Keyboard/mouse Raw Input is separate.
         if os.name == 'nt':
             self.dll.SDL_SetHint(b'SDL_JOYSTICK_RAWINPUT', b'0')
             self.dll.SDL_SetHint(b'SDL_XINPUT_ENABLED', b'1')
@@ -108,7 +109,12 @@ class SDLControllers:
             return
         pointer = self.dll.SDL_GameControllerOpen(index)
         if not pointer:
-            raise InputCaptureError('检测到手柄但无法打开，请检查设备连接。')
+            # Path 1: a pad that cannot be opened (half plugged in, held by its own driver tool)
+            # is left out; keyboard, mouse and the other pads go on. The recording screen says so
+            # until that pad is taken out or opens after being plugged in again.
+            self.unopened.add(self.dll.SDL_JoystickGetDeviceInstanceID(index))
+            self.emit({'type': 'notice', 'code': 'pad_unopened', 'on': True, 'timestamp': self.clock()})
+            return
         ident = self.dll.SDL_JoystickInstanceID(self.dll.SDL_GameControllerGetJoystick(pointer))
         if ident in self.controllers:
             self.dll.SDL_GameControllerClose(pointer)
@@ -125,6 +131,12 @@ class SDLControllers:
         event = Event()
         while self.dll.SDL_PollEvent(C.byref(event)):
             e = event.controller
+            if e.type in (0x605, 0x606, 0x653, 0x654) and self.unopened:
+                # A pad was plugged in or taken out: the ones that would not open may be gone now.
+                present = {self.dll.SDL_JoystickGetDeviceInstanceID(index) for index in range(self.dll.SDL_NumJoysticks())}
+                self.unopened &= present
+                if not self.unopened:
+                    self.emit({'type': 'notice', 'code': 'pad_unopened', 'on': False, 'timestamp': self.clock()})
             if e.type == 0x653:
                 self._open(e.which)
                 continue
@@ -149,22 +161,16 @@ class SDLControllers:
                 self.emit(dict(axis_event(device, e.control, item['axes']), timestamp=stamp))
 
     def resume(self):
-        """Read current state only once the target has regained foreground."""
-        if not self.foreground():
-            return
+        """Read the state of every pad once, when capture starts."""
         self.dll.SDL_GameControllerUpdate()
         for item in self.controllers.values():
             device, pointer = item['device'], item['pointer']
             stamp = self.clock()
             names = PS_BUTTONS if device == 'dualsense' else XBOX_BUTTONS
             for button, code in enumerate(names):
-                if not self.foreground():
-                    return
                 if self.dll.SDL_GameControllerGetButton(pointer, button):
                     self.emit({'type': 'button', 'device': device, 'code': code,
                                'down': True, 'timestamp': stamp, 'resumed': True})
-            if not self.foreground():
-                return
             item['axes'] = [self.dll.SDL_GameControllerGetAxis(pointer, axis) for axis in range(6)]
             for axis in (0, 2, 4, 5):
                 self.emit(dict(axis_event(device, axis, item['axes']), timestamp=stamp, resumed=True))
