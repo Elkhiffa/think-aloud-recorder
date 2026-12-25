@@ -55,7 +55,8 @@ class SessionInputTests(unittest.TestCase):
         capture.stop.return_value = {'state': 'complete'}
         session.finish_inputs(3)
 
-    def test_frozen_startup_clock_times_out_without_starting_listeners(self):
+    def test_video_time_that_has_not_moved_yet_still_starts_listeners(self):
+        """A machine busy loading the game: OBS confirms recording but reports no progress for seconds."""
         from itertools import count
         client,capture=MagicMock(),MagicMock()
         client.get_record_status.return_value=SimpleNamespace(output_active=True,output_duration=0)
@@ -65,13 +66,16 @@ class SessionInputTests(unittest.TestCase):
              patch('input_capture.prepare_capture',return_value=capture), patch.object(recorder.time,'sleep'), \
              patch.object(recorder.time,'perf_counter',side_effect=count(100,.1)):
             session=recorder.Session.start(self.cfg)
-        capture.start.assert_not_called()
-        capture.stop.assert_called_once()
+        capture.start.assert_called_once()
+        capture.stop.assert_not_called()
         client.disconnect.assert_called_once()
         client.stop_record.assert_not_called()
         self.assertEqual(session.meta['state'],'录制中')
-        self.assertEqual(session.meta['input_state'],'failed')
-        self.assertIsNone(session._input_clock_anchor)
+        self.assertEqual(session.meta['input_state'],'recording')
+        # The listeners and the first row of the pairing table start from the same answer.
+        origin=capture.start.call_args.kwargs['origin']
+        self.assertEqual(session._input_clock_anchor[0],origin)
+        self.assertEqual(recorder.read(session.path/'input-clock.json')['samples'][0][:2],[0,0])
         self.assertLessEqual(client.get_record_status.call_count,52)
 
     def test_capture_failure_is_finalized_during_live_clock_check(self):
@@ -83,7 +87,7 @@ class SessionInputTests(unittest.TestCase):
         capture.start(origin=100)
         self.addCleanup(capture.stop)
         session._input_capture = capture
-        session._input_clock_anchor = session._input_clock_trusted = (100, 0, 0)
+        session._input_clock_anchor = (100, 0, 0)
         session._input_clock_continuous = True
         source.callback(dict(type='focus', timestamp=100, foreground=True))
         source.callback(dict(type='button', timestamp=101, device='keyboard', code='W', down=True, foreground=True))
@@ -102,17 +106,8 @@ class SessionInputTests(unittest.TestCase):
         self.assertEqual(value['intervals'][0]['end'], 1.5)
         self.assertTrue(any(g['start'] == 1.5 and g['end'] == 5 for g in value['gaps']))
 
-    def test_startup_pause_does_not_accept_an_advancing_sample(self):
-        session=self.session()
-        client=MagicMock()
-        with self.assertRaisesRegex(RuntimeError,'已暂停'):
-            session.await_input_clock(client,SimpleNamespace(output_active=True,output_paused=True,output_duration=100),100,100.002)
-        client.get_record_status.assert_not_called()
-        self.assertIsNone(session._input_clock_anchor)
-
     def test_journal_failure_does_not_turn_initial_obs_time_into_measured_alignment(self):
-        session = self.session(input_state='recording', input_clock=dict(initial_seconds=.199,
-                                                                       last_verified_seconds=4.199))
+        session = self.session(input_state='recording', input_clock=dict(initial_seconds=.199))
         capture, events = MagicMock(), MagicMock()
         capture.health.return_value = dict(state='failed', error='操作日志写入失败')
         capture.stop.return_value = dict(version=1, state='failed', duration=5.199,
@@ -120,7 +115,6 @@ class SessionInputTests(unittest.TestCase):
         session._input_capture = capture
         session._input_clock_events = events
         session._input_clock_anchor = (100, .199, .001)
-        session._input_clock_trusted = (104, 4.199, .001)
         session._input_clock_continuous = True
         self.assertFalse(session.observe_input_clock(SimpleNamespace(output_duration=5199), 105, 105.002))
         events.close.assert_called_once()
@@ -221,6 +215,20 @@ class SessionInputTests(unittest.TestCase):
         self.assertNotIn('input_clock', session.meta)
         client.start_record.assert_called_once_with()
         client.disconnect.assert_called_once_with()
+
+    def test_playtest_game_marks_the_session_at_start(self):
+        # Path: recording starts while a 跑测验收 game is the active one.
+        client = MagicMock()
+        client.get_record_status.return_value = SimpleNamespace(output_active=True)
+        cfg = {**self.cfg, 'record_inputs': False, 'playtest_of': self.cfg['game'], 'playtest_target': '新手引导'}
+        with patch.object(recorder, 'client', return_value=client), patch.object(recorder, 'ensure_idle'), \
+             patch.object(recorder, 'configure_scene'), patch.object(recorder.shutil, 'disk_usage', return_value=SimpleNamespace(free=10*1024**3)), \
+             patch('input_capture.prepare_capture', return_value=None):
+            session = recorder.Session.start(cfg)
+            plain = recorder.Session.start({**self.cfg, 'record_inputs': False})
+        self.assertEqual((session.meta['acceptance'], session.meta['acceptance_target']), (True, '新手引导'))
+        self.assertEqual(session.meta['game'], self.cfg['game'])
+        self.assertNotIn('acceptance', plain.meta)
 
     def test_progress_callback_failure_cannot_abort_confirmed_recording(self):
         client, capture = MagicMock(), MagicMock()
@@ -440,30 +448,47 @@ class SessionInputTests(unittest.TestCase):
         self.assertEqual(recorder.read(session.path/'录像.whisper.json')['segments'],segments)
         self.assertEqual(session.meta['transcription_state'],'ready')
 
-    def test_pause_trims_to_frozen_obs_duration_and_does_not_resume_inputs(self):
-        session=self.session()
-        capture=MagicMock()
-        capture.stop.return_value={'state':'failed'}
-        session._input_capture=capture
-        session.observe_input_clock(SimpleNamespace(output_duration=0,output_paused=False),100,100.02)
-        self.assertFalse(session.observe_input_clock(SimpleNamespace(output_duration=7000,output_paused=True),112,112.02))
-        self.assertEqual(capture.stop.call_args.kwargs['trim_to'],7)
-        self.assertIsNone(session._input_capture)
-        self.assertFalse(session.observe_input_clock(SimpleNamespace(output_duration=9000,output_paused=False),114,114.02))
-        self.assertEqual(capture.stop.call_count,1)
+    def test_picture_watch_names_lost_frames_and_a_picture_that_stays_black(self):
+        import base64
+        now=SimpleNamespace(value=0.)
+        frames=SimpleNamespace(value=(0,0));pixel=SimpleNamespace(value=0)
+        def send(name,data=None):
+            if name=='GetStats':return SimpleNamespace(output_skipped_frames=frames.value[0],render_skipped_frames=0,output_total_frames=frames.value[1])
+            if name=='GetCurrentProgramScene':return SimpleNamespace(scene_name='synthetic scene')
+            bmp=b'BM'+bytes(8)+(54).to_bytes(4,'little')+bytes(40)+bytes([pixel.value])*(32*18*3)
+            return SimpleNamespace(image_data='data:image/bmp;base64,'+base64.b64encode(bmp).decode())
+        client=SimpleNamespace(send=send)
+        watch=recorder.PictureWatch(clock=lambda:now.value)
+        self.assertEqual(watch.observe(client),[])
+        now.value=5;frames.value=(3,150)
+        self.assertEqual(watch.observe(client),[])  # a loading screen, and 2% of the frames
+        now.value=10;frames.value=(32,300)
+        self.assertEqual(watch.observe(client),['画面正在丢帧'])
+        now.value=15;frames.value=(32,450)
+        self.assertEqual(watch.observe(client),['画面持续全黑'])
+        now.value=20;frames.value=(32,600);pixel.value=90
+        self.assertEqual(watch.observe(client),[])
 
-    def test_missed_pause_or_cumulative_drift_trims_to_last_trusted_sample(self):
+    def test_video_time_falling_behind_keeps_inputs_and_the_pairing_of_both_clocks(self):
         session=self.session()
         capture=MagicMock()
-        capture.stop.return_value=dict(version=1,state='failed',duration=5,timebase='video_seconds',intervals=[],gaps=[])
         session._input_capture=capture
         self.assertTrue(session.observe_input_clock(SimpleNamespace(output_duration=0),100,100.02))
         self.assertTrue(session.observe_input_clock(SimpleNamespace(output_duration=5000),105,105.02))
-        self.assertFalse(session.observe_input_clock(SimpleNamespace(output_duration=7000),112,112.02))
-        self.assertEqual(capture.stop.call_args.kwargs['trim_to'],5)
-        data=recorder.read(session.path/'input-events.json')
-        self.assertEqual(data['duration'],7)
-        self.assertEqual((data['gaps'][0]['start'],data['gaps'][0]['end']),(5,7))
+        # The game stalled and OBS dropped a second of frames.
+        self.assertTrue(session.observe_input_clock(SimpleNamespace(output_duration=6000),106.99,107.01))
+        self.assertTrue(session.observe_input_clock(SimpleNamespace(output_duration=11000),112,112.02))
+        capture.stop.assert_not_called()
+        self.assertIs(session._input_capture,capture)
+        self.assertTrue(session._input_clock_continuous)
+        # What the capture says is wrong right now is kept for the recording screen.
+        self.assertEqual(session.input_notices,[])
+        capture.health.return_value=dict(state='recording',error=None,notices=['pad_unopened'])
+        self.assertTrue(session.observe_input_clock(SimpleNamespace(output_duration=12000),113,113.02))
+        self.assertEqual(session.input_notices,['pad_unopened'])
+        data=recorder.read(session.path/'input-clock.json')
+        self.assertEqual(data['columns'],['system_seconds','video_seconds','uncertainty_seconds'])
+        self.assertEqual([row[:2] for row in data['samples']],[[0,0],[5,5],[6.99,6],[12,11],[13,12]])
 
     def test_obs_query_jitter_is_tolerated_without_moving_original_clock_anchor(self):
         session=self.session()
@@ -476,15 +501,16 @@ class SessionInputTests(unittest.TestCase):
         self.assertEqual(session._input_clock_anchor,(100.05,0,.04999999999999716))
         capture.stop.assert_not_called()
 
-    def test_unknown_obs_clock_fails_closed_at_last_trusted_video_point(self):
+    def test_one_reply_without_a_video_time_is_skipped(self):
         session=self.session()
-        capture=MagicMock();capture.stop.return_value={'state':'failed'}
+        capture=MagicMock()
         session._input_capture=capture
         self.assertTrue(session.observe_input_clock(SimpleNamespace(output_duration=4000),100,100.02))
-        self.assertFalse(session.observe_input_clock(SimpleNamespace(output_duration=float('nan')),105,105.02))
-        self.assertEqual(capture.stop.call_args.kwargs['trim_to'],4)
+        self.assertTrue(session.observe_input_clock(SimpleNamespace(output_duration=float('nan')),105,105.02))
+        capture.stop.assert_not_called()
+        self.assertEqual(len(recorder.read(session.path/'input-clock.json')['samples']),1)
 
-    def test_pause_actually_trims_collected_intervals_and_final_media_extends_gap(self):
+    def test_recording_that_ends_badly_keeps_every_input_collected(self):
         from input_capture import InputRecorder
         session=self.session(media={'duration':12})
         clock=SimpleNamespace(value=100.)
@@ -498,26 +524,42 @@ class SessionInputTests(unittest.TestCase):
         for seconds,code,down in [(1,'A',True),(2,'A',False),(6,'B',True),(11,'C',True),(13,'C',False)]:
             clock.value=100+seconds
             capture.feed(dict(type='button',device='keyboard',code=code,down=down,timestamp=clock.value,foreground=True))
+        session.observe_input_clock(SimpleNamespace(output_duration=7000),107,107)
         clock.value=114
-        session.observe_input_clock(SimpleNamespace(output_duration=7000,output_paused=True),114,114)
+        session.finish_inputs(interrupted=True,error='与录制引擎的连接中断，操作采集已停止。')
         data=recorder.read(session.path/'input-events.json')
-        self.assertEqual([(i['code'],i['start'],i['end']) for i in data['intervals']],[('A',1,2),('B',6,7)])
-        self.assertEqual(data['duration'],7)
+        # The engine last answered at 7 s; what was pressed after that is still what happened.
+        self.assertEqual([(i['code'],i['start'],i['end']) for i in data['intervals']],[('A',1,2),('B',6,14),('C',11,13)])
+        self.assertEqual(data['duration'],14)
+        self.assertFalse((session.path/'input-events.revocation.json').exists())
         source.stop.assert_called_once()
-        (session.path/'录像.mp4').write_bytes(b'synthetic published media')
-        with patch.object(recorder,'probe',return_value={'duration':12}):session.prepare_video()
-        data=recorder.read(session.path/'input-events.json')
-        self.assertEqual((data['gaps'][-1]['start'],data['gaps'][-1]['end']),(7,12))
-        self.assertIn('没有可靠操作数据',data['gaps'][-1]['reason'])
 
-    def test_restart_recovers_only_last_verified_clock_and_preserves_completed_capture(self):
-        session=self.session(input_clock={'last_verified_seconds':3})
+    def test_record_whose_last_write_never_landed_is_rebuilt_from_its_log_when_the_video_is_prepared(self):
+        from input_capture import InputRecorder
+        session=self.session(media={'duration':3},input_state='failed')
+        clock=SimpleNamespace(value=100.)
+        capture=InputRecorder(session.path,lambda:MagicMock(),clock=lambda:clock.value,flush_interval=60)
+        capture.start(origin=100)
+        for seconds,down in ((1,True),(2,False)):
+            clock.value=100+seconds
+            capture.feed(dict(type='button',device='keyboard',code='A',down=down,timestamp=clock.value))
+        capture._flush()  # what is on disk when the final write is refused: the log and a pointer to it
+        self.assertEqual(recorder.read(session.path/'input-events.json')['intervals'],[])
+        (session.path/'录像.mp4').write_bytes(b'synthetic published media')
+        with patch.object(recorder,'probe',return_value={'duration':3}):session.prepare_video()
+        data=recorder.read(session.path/'input-events.json')
+        self.assertEqual([(i['code'],i['start'],i['end']) for i in data['intervals']],[('A',1,2)])
+        self.assertEqual((data['state'],session.meta['input_state']),('interrupted','interrupted'))
+        capture.stop()
+
+    def test_restart_keeps_what_was_saved_and_preserves_completed_capture(self):
+        session=self.session()
         recorder.write(session.path/'input-events.json',dict(version=1,state='recording',duration=5,timebase='video_seconds',
             intervals=[dict(id='a',device='keyboard',code='A',kind='button',start=2,end=4)],gaps=[]))
         session.finish_inputs(5,interrupted=True)
         data=recorder.read(session.path/'input-events.json')
-        self.assertEqual(data['intervals'][0]['end'],3)
-        self.assertEqual((data['gaps'][0]['start'],data['gaps'][0]['end']),(3,5))
+        self.assertEqual((data['state'],data['intervals'][0]['end']),('interrupted',4))
+        self.assertFalse((session.path/'input-events.revocation.json').exists())
         # A later transcription interruption is unrelated to already finalized input.
         data['state']='complete'
         recorder.write(session.path/'input-events.json',data)

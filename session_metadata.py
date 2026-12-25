@@ -104,6 +104,16 @@ def set_acceptance(folder, on, target=''):
     return acceptance(meta)
 
 
+def set_game_windows(folder, windows):
+    """Which windows count as the game for this session, picked after the recording."""
+    if (not isinstance(windows, list) or len(windows) > 50 or not all(
+            isinstance(item, list) and len(item) == 2 and all(isinstance(part, str) and len(part) <= 260 for part in item)
+            for item in windows)):
+        raise ValueError('游戏窗口的选择无效。')
+    update_metadata(folder, {'game_windows': windows})
+    return windows
+
+
 def rename_session(folder, name):
     if not isinstance(name, str) or len(name) > MAX_SESSION_NAME or any(ord(c) < 32 or ord(c) == 127 for c in name):
         raise ValueError('片段名称最多 4096 字，不能包含换行或控制字符。')

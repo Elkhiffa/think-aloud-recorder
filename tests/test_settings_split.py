@@ -54,6 +54,50 @@ class SettingsSplitTests(unittest.TestCase):
         # The active game's merged values are what recording reads.
         self.assertEqual(self.service._cfg['preset'], '流畅 1080p60')
 
+    def test_playtest_game_records_under_the_base_game_into_its_own_folder(self):
+        # Path: the new-game wizard with 跑测验收 ticked; then switching back to the live game in the game tabs.
+        first, _ = self.make_games()
+        folder = self.root / 'playtest-library'
+        result = self.service.save_preset({'name': '燕云十六声', 'playtest_of': '燕云十六声', 'playtest_target': ' 新手引导 ',
+                                           'vault': str(folder), 'window': 'test-client',
+                                           'game_hotword_files': [], 'hotword_manual': ''})
+        self.assertTrue(result['ok'], result)
+        playtest = self.service._cfg['presets'][result['data']['id']]
+        self.assertEqual((playtest['game'], playtest['name']), ('燕云十六声', '燕云十六声 跑测验收'))
+        self.assertEqual((playtest['playtest_of'], playtest['playtest_target']), ('燕云十六声', '新手引导'))
+        self.assertNotEqual(playtest['vault'], self.service._cfg['presets'][first]['vault'])
+        self.assertIn('yanyun', ids(playtest['hotword_files']))
+        self.assertEqual(self.service._cfg['playtest_target'], '新手引导')
+        self.assertTrue(self.service.save_general({'preset': '流畅 1080p60'})['ok'])
+        self.assertEqual(self.service._cfg['presets'][result['data']['id']]['name'], '燕云十六声 跑测验收')
+        self.assertEqual(self.service._cfg['presets'][first]['playtest_of'], '')
+        # Path: the next run checks something else; the target is retyped on the main screen.
+        ident = result['data']['id']
+        self.assertTrue(self.service.select_preset(ident)['ok'])
+        changed = self.service.set_playtest_target(' 商店改版 ')
+        self.assertTrue(changed['ok'], changed)
+        self.assertEqual(changed['data']['config']['playtest_target'], '商店改版')
+        self.assertEqual(self.service._cfg['presets'][ident]['playtest_target'], '商店改版')
+        # Path: last run's target was still in the field when this run started; it is put right mid-recording.
+        from types import SimpleNamespace
+        running = SimpleNamespace(meta={'acceptance': True, 'acceptance_target': '商店改版'})
+        running.update = running.meta.update
+        self.service._active = running
+        self.assertTrue(self.service.set_playtest_target('背包整理')['ok'])
+        self.assertEqual((running.meta['acceptance_target'], self.service._cfg['playtest_target']), ('背包整理', '背包整理'))
+        self.service._active = None
+        self.assertTrue(self.service.set_playtest_target('商店改版')['ok'])
+        self.assertTrue(self.service.select_preset(first)['ok'])
+        self.assertFalse(self.service.set_playtest_target('不是跑测验收的游戏')['ok'])
+        self.assertTrue(self.service.select_preset(ident)['ok'])
+        self.assertEqual(self.service._cfg['playtest_target'], '商店改版')
+        # An ordinary game made while the playtest game is active is not a playtest game.
+        other = self.service.save_preset({'name': '另一个游戏', 'vault': str(self.root / 'third'), 'window': 'w3',
+                                          'game_hotword_files': []})
+        self.assertEqual(self.service._cfg['presets'][other['data']['id']]['playtest_of'], '')
+        self.assertTrue(self.service.select_preset(first)['ok'])
+        self.assertEqual((self.service._cfg['playtest_of'], self.service._cfg['playtest_target']), ('', ''))
+
     def test_replacing_the_general_vocabulary_keeps_game_vocabularies(self):
         first, _ = self.make_games()
         self.assertTrue(self.service.save_general({'general_hotword_files': [vocabulary('uiux', '弹窗')]})['ok'])
@@ -89,13 +133,17 @@ class SettingsSplitTests(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertIn('不支持', result['error'])
 
-    def test_monitor_source_turns_input_recording_off_everywhere(self):
+    def test_recording_the_whole_display_keeps_input_recording_for_every_game(self):
         first, second = self.make_games()
         result = self.service.save_general({'source': '整个显示器', 'monitor': 'monitor-id', 'record_inputs': True})
         self.assertTrue(result['ok'], result)
         presets = self.service._cfg['presets']
-        self.assertFalse(presets[first]['record_inputs'])
-        self.assertFalse(presets[second]['record_inputs'])
+        self.assertTrue(presets[first]['record_inputs'])
+        self.assertTrue(presets[second]['record_inputs'])
+        self.assertTrue(self.service._cfg['record_inputs'])
+        # A later general save that does not mention it leaves it on.
+        self.assertTrue(self.service.save_general({'monitor': 'monitor-id'})['ok'])
+        self.assertTrue(self.service._cfg['presets'][first]['record_inputs'])
 
 
 class DigestTests(unittest.TestCase):

@@ -18,9 +18,7 @@ to zoom/render.
 - The independent foreground observer checks the actual foreground HWND on each
   acknowledged marker. A disagreement must persist for 64 ms before it adds a
   prospective transition. It never backdates newly acquired authorization or
-  recovers previously discarded input. Existing per-event HWND/process checks,
-  marker watermarks, transition exclusion bands and late-event revocation remain.
-  Resumed holds are sampled again after the recovered boundary.
+  recovers previously discarded input.
 - The writer records a count inside an existing focus gap instead of persisting
   one point for every rejected input. Other adjacent uncertain samples are
   grouped until a trusted input/transition/checkpoint separates them.
@@ -77,8 +75,8 @@ Production now selects `recording_scope: all`. Physical intervals remain intact
 across foreground changes, including held controls and background controller
 events. The journal stores window-context records separately; final sidecars
 publish `window_states` independently of `gaps`. Missing/late window observations
-make the context unknown and do not revoke physical input. Video-clock cutoffs,
-device disconnects and actual collector errors still have their own semantics.
+make the context unknown and do not affect physical input. Device disconnects
+and actual collector errors still have their own semantics.
 
 The viewer defaults to all inputs and offers a foreground-only display filter.
 It clips displayed holds to known foreground spans without editing saved facts,

@@ -64,7 +64,6 @@ class NativeLifecycleSmoke(unittest.TestCase):
                 for _ in range(12):
                     self.assertFalse(user.IsWindowVisible(hwnd))
                     self.assertNotEqual(user.GetForegroundWindow(), hwnd)
-                    self.assertFalse(source._eligible)
                     self.assertTrue(source.healthy())
                     self.assertEqual(capture.health()['state'], 'recording')
                     self.assertEqual(capture.snapshot()['intervals'], [])

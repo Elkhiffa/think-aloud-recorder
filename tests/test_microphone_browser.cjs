@@ -49,7 +49,8 @@ const server=http.createServer((req,res)=>{
    assert.equal(await page.locator('#capturePanel').evaluate(el=>el.offsetHeight),height);
   }
   await state('silent',{quiet_seconds:121});await page.waitForFunction(()=>document.querySelector('#homeStatus').classList.contains('microphone-warning'));
-  assert.match(await page.locator('#homeStatus').textContent(),/2 分钟/);
+  assert.equal(await page.locator('#homeStatus').textContent(),'','what is wrong is said once, on the right');
+  assert.match(await page.locator('#liveAlert').innerText(),/没有收到麦克风声音/);assert.equal(await page.locator('#livePrompt').isVisible(),false,'what is wrong takes the place of the prompt');
   const timer=await page.locator('#recordingTime').boundingBox(),button=await page.locator('#recordButton').boundingBox(),meter=await page.locator('#microphoneMonitor').boundingBox();
   const block=await page.locator('#capturePanel').boundingBox();
   // Clock, meter and stop bar stack inside the record block without overlapping.
@@ -64,8 +65,25 @@ const server=http.createServer((req,res)=>{
   }
   await page.setViewportSize({width:720,height:520});
   await page.screenshot({path:path.join(out,'recording-silent-compact.png')});
+  // What the engine and the input capture report goes on the same banner, one block each.
+  await page.evaluate(()=>Object.assign(fixture.state.activity,{status:'录制中 · 画面正在丢帧 · 操作记录已中断',detail:'操作日志写入失败（合成测试）'}));
+  await page.waitForFunction(()=>document.querySelectorAll('#liveAlert .live-title').length===3);
+  assert.deepEqual(await page.locator('#liveAlert .live-title').allInnerTexts(),['画面正在丢帧','操作记录已中断','超过 2 分钟没有收到麦克风声音']);
+  assert.match(await page.locator('#liveAlert').innerText(),/操作日志写入失败/);
+  {const rect=await page.locator('#liveAlert').boundingBox();assert.ok(rect.y>=0&&rect.y+rect.height<=521&&rect.x+rect.width<=721,'the banner stays inside the smallest window');}
+  await page.screenshot({path:path.join(out,'recording-alerts-compact.png')});
+  // 触发路径：手柄线程打不开一个手柄、写盘线程连续 10 秒写不进，监视循环把两个名字放进状态。
+  await page.evaluate(()=>Object.assign(fixture.state.activity,{status:'录制中 · 有手柄没接进操作记录 · 操作记录暂时存不进硬盘',detail:'录制中'}));
+  await page.waitForFunction(()=>document.querySelector('#liveAlert .live-title')?.textContent==='有手柄没接进操作记录');
+  assert.deepEqual(await page.locator('#liveAlert .live-title').allInnerTexts(),['有手柄没接进操作记录','操作记录暂时存不进硬盘','超过 2 分钟没有收到麦克风声音']);
+  assert.match(await page.locator('#liveAlert').innerText(),/重新插一下这个手柄/);assert.match(await page.locator('#liveAlert').innerText(),/保存盘是否还连着/);
+  {const rect=await page.locator('#liveAlert').boundingBox();assert.ok(rect.y>=0&&rect.y+rect.height<=521&&rect.x+rect.width<=721,'the banner stays inside the smallest window');}
+  await page.screenshot({path:path.join(out,'recording-pad-and-disk-alerts-compact.png')});
+  await page.evaluate(()=>Object.assign(fixture.state.activity,{status:'录制中',detail:''}));
+  await page.waitForFunction(()=>document.querySelectorAll('#liveAlert .live-title').length===1);
   await state('signal',{level:.4,quiet_seconds:0});
   await page.waitForFunction(()=>!document.querySelector('#homeStatus').classList.contains('microphone-warning'));
+  assert.equal(await page.locator('#liveAlert').isVisible(),false);assert.equal(await page.locator('#livePrompt').isVisible(),true);
   assert.equal(await page.locator('#microphoneMonitor').textContent(),'');
   await page.evaluate(()=>fixture.hold=true);
   await page.waitForFunction(()=>typeof fixture.release==='function');

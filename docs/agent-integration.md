@@ -38,14 +38,18 @@ Think Aloud 负责保存原始资料并提供回看。外部 agent 可以把资�
 
 ## 导出到团队表格（think-aloud-export）
 
-整理好的场次，在场次库详情点「复制导出指令」，粘上组内公共表的链接（可注明 sheet 名），发给 CodeMaker、Claude 或 Codex。agent 用 `think-aloud-export`：
+按组内公共表的格式导出时，在整理好的场次的场次库详情点「复制导出指令」，粘上公共表的链接（可注明 sheet 名），发给 CodeMaker、Claude 或 Codex。agent 用 `think-aloud-export`：
 
 - 读公共表的格式：表头、每列已用过的取值、截图列（skill 自带 `scripts\read_table.py`，只读）；
 - 用 `agent_cli.py export-rows VAULT --session ID`（可重复，或 `--all`）取这场的判断，只留与表主题相关的问题和 bug，合并重复；
-- 按表里已有的用词填每一列，截所指时刻的画面；拿不准的格子留空，这些行排在新表最前面，并在汇报里逐条列出；
+- 按表里已有的用词填每一列，截所指时刻的画面；拿不准的格子填推荐值，这些行排在新表最前面，原因写在「核对（不复制）」列；
 - 用 `scripts\write_sheet.py` 在你自己的云空间新建一张同格式的表（截图列放不下的图追加到备注）。
 
 公共表只读；确认没问题后，由你自己复制到公共表。反馈人第一次使用时问一次，记在 skill 目录的 `profile.json`。需要 `popo-cli`（CodeMaker 和 popo-doc skill 自带）。
+
+**跑测直出（一条指令从整理做到导出）**：场次录完、转写完成之前就可以在主窗口“上一场”或场次库详情点「复制直出指令」，指令立即复制，不需要公共表链接：agent 按内置的固定格式新建草稿表。agent 先用只读的 `agent_cli.py transcription-status SESSION` 等转写（`recording`/`pending` 继续等，`ready` 往下做，`failed`/`not_started`/`no_narration` 不会自己完成，直接汇报），再按 `think-aloud-judgments` 整理提交、按 `think-aloud-export` 导出到草稿表，全程不问人，最后一次性汇报。上面两条单独的指令照旧可用。
+
+**从表格的一行回到录像**：`export-rows` 每行带 `locate`，即定位码 `TA:<场次编号>@<秒>`（秒取所指时刻 `refers_start`，没有就取 `frame_at`，保留到 0.1 秒）。在场次库窗口按 Ctrl+G（只在这个窗口里有效）或点标题栏的「定位」，粘贴定位码回车就打开那一场的回看并跳到那一刻；剪贴板里正好是定位码时会预先填好。勾选「跟随剪贴板」后，软件每半秒看一次剪贴板，复制到新的定位码就直接跳过去（同一个码不重复跳），按钮显示「定位 · 跟随剪贴板」；默认关，关掉场次库窗口也随之关闭。只认这个格式：剪贴板里的其他内容不保存、不传给页面、不上传。
 
 **版本验收场次**：在场次库详情打开「版本验收」（可填验收对象，如玩法名）。这样的场次照常单场整理和导出，但不进洞察、议题对应、标签和 Bug 汇总；`scan` 和 `evidence` 会带上 `acceptance`、`acceptance_target`。已经挂过议题的场次后来再标验收，那些对应在 `issues-list` 里记为 `links_excluded`，取消验收后恢复。
 
@@ -131,7 +135,7 @@ v2 保留 v1 的 session_id、revision、summary、coverage、events、questions
 }
 ```
 
-`said` 必须有原话引用；其文字、时间和说话人由程序从原始逐字稿展开。`refers_to` 使用录像秒数，范围不能越界；`basis` 为 `same_time|retrospective|unknown|earlier_session`，回顾实例的结束不得晚于最早 `said.start`，可选 note 最多 200 字；`earlier_session` 表示所指在本场之前的游玩，不填 start/end，note 必填。可选 `compare_to:{start,end,note?}` 记录比较判断的第二个时刻。`event_id` 必须存在；statement 最多 300 字，不添加原话未表达的判断。`design_defect` 按设计缺陷取值：`missing_info|unclear_meaning|wrong_expectation|no_feedback|visual_hierarchy|blocked|hard_to_operate|missing_feature|value|display_error|observation`（定义见 skills/think-aloud-judgments）。observation 以外须带 `evidence_source`（behavior|spoken|expert）、`valence`（positive|negative|neutral）、`intensity`（1–3）、`owner`（ui_interaction|visual_hierarchy|copy|tutorial|system|input|implementation|gameplay|art）；observation 和 display_error 以外须带 `symptom`（`goal_unclear|unnoticed|hard_to_perceive|not_found|not_understood|unsupported|cant_execute|costly|outcome_unclear|value`，玩家卡在哪一环）。可选 `secondary_defect` 记另一个同样成立的缺陷。`display_error` 必须带 bug；`value` 不接受正面评价，正面评价记 observation。按设计缺陷整理之前的结果写 `kind`，取旧分类 `confusion|obstacle|cost|positive|negative|expectation|suggestion|self_correction|observation`，照常可读，界面上以灰色显示，重新整理后换成新分类；同一条不能同时写 `kind` 和 `design_defect`。`instances-query`、`export-rows` 的 `kind` 列是统一后的类型，两代都能读。`validate` 和 `submit` 回执里的 `statement_check` 提醒原话引用过多、写了读者看不到的东西，不拦截；confidence 为 `high|medium|low`。补充 evidence 最多 12 条：画面事实（observation 最多 300 字且位于 coverage 已检查范围），或操作引用 `{kind:"input",ref}`（需 coverage.inputs 不为 none）。`inputs-summary SESSION --start S --end E` 把同一按键或摇杆的连续操作合并成区段，首尾编号可直接作为操作引用，每次最多 10 分钟。
+`said` 必须有原话引用；其文字、时间和说话人由程序从原始逐字稿展开。`refers_to` 使用录像秒数，范围不能越界；`basis` 为 `same_time|retrospective|unknown|earlier_session`，回顾实例的结束不得晚于最早 `said.start`，可选 note 最多 200 字；`earlier_session` 表示所指在本场之前的游玩，不填 start/end，note 必填。可选 `compare_to:{start,end,note?}` 记录比较判断的第二个时刻。`event_id` 必须存在；statement 最多 300 字，不添加原话未表达的判断。`design_defect` 按设计缺陷取值：`missing_info|unclear_meaning|wrong_expectation|no_feedback|visual_hierarchy|blocked|hard_to_operate|missing_feature|value|display_error|observation`（定义见 skills/think-aloud-judgments）。observation 以外须带 `evidence_source`（behavior|spoken|expert）、`valence`（positive|negative|neutral）、`intensity`（1–3）、`owner`（ui_interaction|visual_hierarchy|copy|tutorial|system|input|implementation|gameplay|art）；observation 和 display_error 以外须带 `symptom`（`goal_unclear|unnoticed|hard_to_perceive|not_found|not_understood|unsupported|cant_execute|costly|outcome_unclear|value`，玩家卡在哪一环）。可选 `secondary_defect` 记另一个同样成立的缺陷。`display_error` 必须带 bug；`value` 不接受正面评价，正面评价记 observation。按设计缺陷整理之前的结果写 `kind`，取旧分类 `confusion|obstacle|cost|positive|negative|expectation|suggestion|self_correction|observation`，照常可读，界面上以灰色显示，重新整理后换成新分类；同一条不能同时写 `kind` 和 `design_defect`。`instances-query`、`export-rows` 的 `kind` 列是统一后的类型，两代都能读。`validate` 和 `submit` 回执里的 `statement_check` 提醒原话引用过多、写了读者看不到的东西，不拦截；confidence 为 `high|medium|low`。补充 evidence 最多 12 条：画面事实（observation 最多 300 字且位于 coverage 已检查范围），或操作引用 `{kind:"input",ref}`（需 coverage.inputs 不为 none）。`inputs-summary SESSION --start S --end E` 把同一按键或摇杆的连续操作合并成区段，首尾编号可直接作为操作引用，每次最多 10 分钟。`game-windows SESSION` 列出整屏录制的场次里到过前台的窗口（`exe`、`window_class`、`title`、前台秒数 `seconds`、是否算游戏 `game`）；`--set EXE WINDOW_CLASS`（可重复，给出的就是全部）改哪些算游戏，`evidence` 的 `coverage.window_states` 随之重判，原始记录不改写；录制中的场次拒绝。
 
 `issue_tags` 必须已登记。screen 按界面组命名：出现和上一屏不同的一级或二级页签即为新的一组，编号写 `组名/一级页签/二级页签`（组名取上一屏打开它时的入口文字；新界面有自己的标题且与入口不同时写 `入口名（标题）`，如 `活动（燕语江湖）/活动`；入口只是“前往”“查看”类动作按钮时用标题；入口与界面都没有文字、或入口文字随状态变化时，暂定组名并交用户确认），这一组里打开的侧窗、弹窗写在组下；可为 null。存在游戏目录时，非空 screen 必须在目录中，目录里还没有的新界面标 `screen_proposed: true`，由跨场次整理按同一规则收入目录，原写法记为别名；同一组界面可从多个入口进入时只保留一个编号，其他入口的写法记为别名。界面之间可以交叉跳转，跳转经过的界面组按顺序写在可选的 `route` 列表，同组内切页签、开侧窗不记；screen 只放最终所在界面。`catalog-rename VAULT GAME OLD NEW` 把目录里的界面改为新编号，旧编号保留为别名。screen 为 null 时可用 `screen_context` 说明原因：`hud`（HUD、战斗、大世界）、`multi_screen`（跨多个界面的总体评价）、`outside_game`（游戏外窗口）、`unknown`。elements 记录画面上的文字，不要求在目录中登记。`validate`、`submit`、`status` 均支持 v2，提交和状态返回实例数量。回看在所属事件下显示中文类型、陈述、标签，以及分别定位原话起点和所指起点的“说”“指”按钮；指向本场之前的只显示说明，有对照时刻的另有“对照”按钮。人工校准仍仅作用于事件。
 

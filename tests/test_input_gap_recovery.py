@@ -29,24 +29,7 @@ class GapRecoveryTests(unittest.TestCase):
                 dict(start=4,end=5,type='capture',reason='error')]
         self.assertEqual(compact_gaps(gaps), gaps)
 
-    def test_live_rejected_event_storm_keeps_bounded_checkpoint_and_journal(self):
-        clock = [100.]
-        source = SimpleNamespace(start=lambda callback: None, stop=lambda: None)
-        with TemporaryDirectory() as folder:
-            capture = InputRecorder(folder, lambda: source, clock=lambda: clock[0], flush_interval=1000)
-            capture.start()
-            for i in range(10000):
-                clock[0] = 101+i*.004
-                capture.feed(dict(type='coverage_gap', timestamp=clock[0], end=clock[0]))
-                if i % 500 == 0:
-                    capture._flush()
-            value = capture.stop()
-            self.assertEqual(value['intervals'], [])
-            self.assertLess(len(value['gaps']), 4)
-            self.assertEqual(sum(g.get('discarded_events',0) for g in value['gaps']), 10000)
-            self.assertLess(Path(folder,'input-events.journal').stat().st_size, 2000)
-
-    def test_missing_return_notification_recovers_only_future_confirmed_events(self):
+    def test_missing_return_notification_is_recovered_from_the_live_window(self):
         target = TargetWindow(1,2,3,'test')
         observer = ForegroundObserver(target, lambda: 102.)
         ledger = observer.ledger
@@ -57,19 +40,15 @@ class GapRecoveryTests(unittest.TestCase):
         self.assertFalse(ledger.transitions[-1][1])
         observer._confirm_focus(True, 101.08)
         self.assertEqual(observer.focus_reconciliations, 1)
-        ledger.publish(102)
-        self.assertFalse(ledger.authorized(100.8))
-        self.assertFalse(ledger.authorized(101.05))
-        self.assertFalse(ledger.authorized(101.10))
-        self.assertTrue(ledger.authorized(101.2))
+        self.assertTrue(ledger.transitions[-1][1])
         source = WindowsInputSource(target, 'unused', lambda: 102.)
         source._observer = observer
         events = []
         source.callback = events.append
-        source._pending = [dict(type='button',timestamp=t,device='keyboard',code='W',foreground=True,down=True) for t in (100.8,101.2)]
+        source._pending = [dict(type='button',timestamp=t,device='keyboard',code='W',down=True) for t in (100.8,101.2)]
         source._flush_pending()
-        self.assertEqual([e['timestamp'] for e in events if e['type']=='button'], [101.2])
-        self.assertAlmostEqual(source._resume_due, 102.064)
+        self.assertEqual([e['timestamp'] for e in events if e['type']=='button'], [100.8,101.2])
+        self.assertEqual([e['foreground'] for e in events if e['type']=='focus'], [False,True])
 
     def test_transient_focus_disagreement_does_not_override_notifications(self):
         observer = ForegroundObserver(TargetWindow(1,2,3,'test'),lambda: 102.)
@@ -81,15 +60,15 @@ class GapRecoveryTests(unittest.TestCase):
         self.assertEqual(observer.focus_reconciliations,0)
         self.assertEqual(observer.ledger.transitions,[(100,False)])
 
-    def test_late_notification_after_reconciliation_still_revokes(self):
+    def test_late_notification_only_leaves_a_doubtful_stretch_when_every_input_is_kept(self):
         ledger = ForegroundLedger()
         ledger.note(False,100)
         ledger.publish(101)
         ledger.reconcile(True,101.1)
         ledger.publish(102)
-        ledger.note(False,101.5,observed=103)
-        self.assertEqual(ledger.invalid_from,101.5)
-        self.assertFalse(ledger.authorized(101.7))
+        ledger.note(False,100.9)  # the game stalled; this one arrives after a newer transition
+        ledger.note(False,101.5)
+        self.assertEqual(ledger.transitions,[(100,False),(101.1,True),(101.5,False)])
 
     def test_review_compacts_evidence_without_mutating_stored_sidecar(self):
         with TemporaryDirectory() as folder:

@@ -8,11 +8,11 @@ Windows 游戏体验记录器：录下游戏画面与口述，在独立窗口同
 
 简体中文 | [English](README.en.md)
 
-[下载](https://github.com/Elkhiffa/think-aloud-recorder/releases/latest) · [安装分析 skill](docs/agent-integration.md#skill-安装与更新) · [0.11.2 改动汇总](docs/changes-2026-11-10.md)
+[下载](https://github.com/Elkhiffa/think-aloud-recorder/releases/latest) · [安装分析 skill](docs/agent-integration.md#skill-安装与更新) · [0.12.1 改动汇总](docs/changes-2026-12-25.md)
 
 </div>
 
-当前源码版本为 **0.11.2**，本轮改动见 [0.11.2 改动汇总](docs/changes-2026-11-10.md)；此前记录见 [0.11.1](docs/changes-2026-11-08.md)、[0.11.0](docs/changes-2026-11-07.md)、[0.10.9](docs/changes-2026-10-24.md)、[0.9.0](docs/changes-2026-10-22.md)、[0.8.1](docs/changes-2026-10-15.md)、[0.8.0](docs/changes-2026-10-13.md)、[0.7.8](docs/changes-2026-10-09.md)、[2026-10-08 改动汇总](docs/changes-2026-10-08.md) 和 [2026-09-28 改动汇总](docs/changes-2026-09-28.md)。
+当前源码版本为 **0.12.1**，本轮改动见 [0.12.1 改动汇总](docs/changes-2026-12-25.md)；此前记录见 [0.11.2](docs/changes-2026-11-10.md)、[0.11.1](docs/changes-2026-11-08.md)、[0.11.0](docs/changes-2026-11-07.md)、[0.10.9](docs/changes-2026-10-24.md)、[0.9.0](docs/changes-2026-10-22.md)、[0.8.1](docs/changes-2026-10-15.md)、[0.8.0](docs/changes-2026-10-13.md)、[0.7.8](docs/changes-2026-10-09.md)、[2026-10-08 改动汇总](docs/changes-2026-10-08.md) 和 [2026-09-28 改动汇总](docs/changes-2026-09-28.md)。
 
 ## 使用
 
@@ -26,6 +26,28 @@ OBS 确认录像开始时会响一声短促柔和的提示音（约 0.2 秒）�
 首次设置默认将资料库建在软件父级目录下的 `think-aloud-database`，多个版本放在同一父目录时可沿用此位置。若目录已存在，向导会询问是否使用已有资料库，也可选择其他位置；确认并完成设置后才会创建或使用它。设置了“资料总库”后，新建游戏默认放在 `资料总库\游戏名`。已保存的游戏继续使用原路径，不自动搬动已有资料；把旧的单层资料库改成按游戏分文件夹，用 `scripts/migrate_library_layout.py`（先预览，再加 `--apply` 执行，执行前需退出软件）。
 
 需要 Windows 10/11 x64 和 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。软件不安装全局 Python、不改变系统代理。
+
+## 跑测：从录制到问题草稿表
+
+适合日常跑测和版本验收：边玩边说，录完把一条指令交给 agent，拿到一张带截图的 POPO 草稿表，看过后自己搬进正式表。任何游戏都能用，不要求是燕云十六声。
+
+**第一次准备**
+
+1. 首次设置的「准备分析」一步，点「准备分析」下载识别组件并安装分析 skill。电脑上要先装好并打开过 CodeMaker、Claude Code 或 Codex。
+2. 同一步里，录的不是燕云十六声就取消勾选「创建“燕云十六声”项目并安装识别规则」，下一步填自己的游戏名。没有识别规则的游戏照常录制、转写、整理和导出，界面名由 agent 看画面命名，第一批名字需要你核对。
+3. 选转写方式：本地转写要下载约 3 GB 模型，默认用 CPU；Qwen 云端转写要用自己的百炼 API Key，只上传麦克风录音。
+4. 导出需要 `popo-cli`（CodeMaker 和 popo-doc skill 自带）。把操作录屏放进表格还需要 ego 浏览器；没有时表格和截图照常生成，录屏留在本机文件夹里，由你手动拖进去。
+
+**每次跑测**
+
+1. 先打开游戏，再选游戏窗口。选择窗口里每个窗口都有画面预览；同一个游戏可能还开着一个同名的控制台窗口，按画面认，不要按名字认。
+2. 点 **开始录制**，听到提示音后边玩边说。建议先录 10 秒，回看确认画面、声音和操作记录都在，再正式开始。
+3. 结束后，在主窗口「上一场」点 **复制直出指令**，粘贴给 agent。不用等转写完成，agent 会自己等，然后整理、导出，最后一次性汇报。
+4. 打开草稿表。拿不准的行排在最前面，「核对（不复制）」一列写着原因、原话和定位码。复制定位码，在场次库窗口按 Ctrl+G 粘贴回车，就跳到录像的那一刻。
+
+草稿表的内置格式来自一个项目的跑测表，职能一列的取值是策划 / 程序 / CCS / GUI / VX。你们组的表不一样时，先用「复制整理指令」整理，再在场次库详情点「复制导出指令」，粘上你们组公共表的链接，agent 会照那张表的列和用词写。公共表始终只读。
+
+**跑测验收**：想把跑测和平时的体验分开存时，先建好这款游戏，再新建一个游戏并勾选「跑测验收」。它沿用原游戏的界面规则和词库，资料单独存放，不进跨场次分析；主窗口会多一个「跑测目标」，写这一场要验收什么，草稿表用它命名。
 
 ## 软件更新
 
@@ -64,7 +86,13 @@ OBS 确认录像开始时会响一声短促柔和的提示音（约 0.2 秒）�
 
 ## 操作记录
 
-在设置 → 通用中录制范围选择 **游戏窗口** 后，可以勾选「同时记录键鼠与手柄操作」。默认关闭；改为录制整个显示器后自动关闭。启用后，在本次录制期间完整保存键鼠与手柄操作，另行记录目标窗口的前后台状态，切出游戏不再停止操作采集。回看默认显示全部操作，也可筛选「仅游戏前台」；筛选只改变显示，不改原始资料。键鼠使用 Windows Raw Input，手柄使用随便携包提供的 SDL2；Windows 手柄优先使用 XInput 路径，保留 DualSense HIDAPI。真实设备兼容性验证范围见 [采集验证记录](docs/input-capture-validation.md)。
+在设置 → 通用中可以勾选「同时记录键鼠与手柄操作」，默认关闭；录制范围是游戏窗口或整个显示器都能用。启用后，在本次录制期间完整保存键鼠与手柄操作，另行记录前台是哪个窗口，切出游戏不停止操作采集。
+
+> **注意**：开启后，录制期间在任何窗口按的键都会存进这一场，包括聊天内容和密码。录制中不要输入密码；要处理私事，先结束录制。操作记录只存在本机，导出场次时会一起带上。
+
+录制前选的游戏窗口只用来判断「游戏在不在前台」。选错了不影响录下来的操作：在场次库详情展开「游戏窗口」，重新勾选哪些窗口算游戏，前后台标记随之重算，原始记录不改写。录制中出现画面丢帧、持续全黑、手柄没接进操作记录、操作记录存不进硬盘时，主窗口右侧会直接提示。
+
+回看默认显示全部操作，也可筛选「仅游戏前台」；筛选只改变显示，不改原始资料。键鼠使用 Windows Raw Input，手柄使用随便携包提供的 SDL2；Windows 手柄优先使用 XInput 路径，保留 DualSense HIDAPI。真实设备兼容性验证范围见 [采集验证记录](docs/input-capture-validation.md)。
 
 键鼠按下以录制期间实际收到的 Raw Input 事件为准；启动、切回游戏或恢复访问权限时，不凭 Windows 当前的按住状态补造操作，以免系统残留状态被误记为整场长按。状态查询只校验已经收到的按下，帮助处理漏掉的松开。开始采集前或权限不可用时按住的键鼠，会从之后实际收到的按下事件开始记录，不推测此前时长；手柄仍可恢复当前状态。
 
@@ -96,9 +124,9 @@ OBS 确认录像开始时会响一声短促柔和的提示音（约 0.2 秒）�
 
 记录器不附带 AI agent。录像、转写和文件整理完成后，场次最后生成 `agent-ready.json`，供外部会话读取。没有预处理结果时，录制、转写、回看和导出照常可用。
 
-分析由外部 agent（CodeMaker、Codex 或 Claude）按仓库里的三份 skill 完成：单场整理 [`skills/think-aloud-judgments`](skills/think-aloud-judgments) 把一场录制整理成可追溯的判断实例；跨场次分析 [`skills/think-aloud-insight`](skills/think-aloud-insight) 把实例归到议题树，并按你确认的分析简报写洞察报告；导出 [`skills/think-aloud-export`](skills/think-aloud-export) 把一场（或几场）的 bug 和体验问题按组内公共表的格式写进一张新建的 POPO 表格，带截图，你确认后自己复制到公共表（见 [导出到团队表格](docs/agent-integration.md#导出到团队表格think-aloud-export)）。跑测的版本验收场次，在场次库详情打开「版本验收」：照常单场整理和导出，不进洞察。
+分析由外部 agent（CodeMaker、Codex 或 Claude）按仓库里的三份 skill 完成：单场整理 [`skills/think-aloud-judgments`](skills/think-aloud-judgments) 把一场录制整理成可追溯的判断实例；跨场次分析 [`skills/think-aloud-insight`](skills/think-aloud-insight) 把实例归到议题树，并按你确认的分析简报写洞察报告；导出 [`skills/think-aloud-export`](skills/think-aloud-export) 把一场（或几场）的 bug 和体验问题写进一张新建的 POPO 草稿表，带截图，用内置格式或你给的公共表的格式，你看过后自己搬进正式表（见 [导出到团队表格](docs/agent-integration.md#导出到团队表格think-aloud-export)）。跑测的版本验收场次，在场次库详情打开「版本验收」：照常单场整理和导出，不进洞察。
 
-**第一次用之前先安装**：首次设置的“准备分析”一步，一次点击就下载识别组件并装好三份 skill，还可以直接创建燕云十六声项目并装好识别规则（默认勾选）。已经设置过的电脑，在 设置 → 通用 → 记录方法 点「安装分析 skill」，就装进这台电脑已有的 agent 技能目录（CodeMaker 是 `%USERPROFILE%\.codemaker\skills`，Claude Code 是 `%USERPROFILE%\.claude\skills`，Codex 是 `%USERPROFILE%\.codex\skills`），旧副本先备份。软件更新后再点一次即可同步。手动安装见 [Skill 安装与更新](docs/agent-integration.md#skill-安装与更新)。
+**第一次用之前先安装**：首次设置的“准备分析”一步，一次点击就下载识别组件并装好三份 skill，还可以直接创建燕云十六声项目并装好识别规则（默认勾选，录别的游戏时取消）。已经设置过的电脑，在 设置 → 通用 → 记录方法 点「安装分析 skill」，就装进这台电脑已有的 agent 技能目录（CodeMaker 是 `%USERPROFILE%\.codemaker\skills`，Claude Code 是 `%USERPROFILE%\.claude\skills`，Codex 是 `%USERPROFILE%\.codex\skills`），旧副本先备份。软件更新后会自动同步装过的 skill。手动安装见 [Skill 安装与更新](docs/agent-integration.md#skill-安装与更新)。
 
 情景轨道和界面路径识别需要本地文字识别：在 设置 → 通用 下载一次「识别组件」（约 65 MB，固定版本，来自 files.pythonhosted.org），更新软件时保留。
 

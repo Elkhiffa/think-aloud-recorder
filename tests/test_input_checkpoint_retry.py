@@ -78,13 +78,15 @@ class CheckpointRetryTests(unittest.TestCase):
                 sleep.assert_not_called()
                 self.assertEqual(path.read_text(encoding='utf-8'), 'old checkpoint')
 
-    def test_persistent_conflict_keeps_checkpoint_authority_and_reports_failure(self):
+    def interval_rows(self, capture):
+        return [json.loads(line)['value'] for line in capture.journal_path.read_text(encoding='utf-8').splitlines()
+                if json.loads(line)['type'] == 'interval']
+
+    def test_a_file_held_past_the_retries_keeps_capture_and_is_written_once_released(self):
+        """Real library session 20261005-022217: the record file was held for over 0.63 s at 1 h 42 min."""
         capture = self.collector()
         original_checkpoint = capture.path.read_bytes()
         self.tap('A', 1, 1.1)
-        self.source.callback(dict(type='button', timestamp=101.2, device='keyboard',
-                                  code='W', down=True, foreground=True))
-        self.source.callback(dict(type='watermark', timestamp=101.5))
         self.clock.value = 103
         replace = os.replace
         attempts = []
@@ -96,18 +98,14 @@ class CheckpointRetryTests(unittest.TestCase):
             return replace(temp, destination)
 
         with patch.object(input_capture.os, 'replace', side_effect=blocked), \
-                patch.object(input_capture.time, 'sleep') as sleep, \
-                patch.object(capture, '_writer_stop', Mock(wait=Mock(return_value=False))):
+                patch.object(input_capture.time, 'sleep'), \
+                patch.object(capture, '_writer_stop', Mock(wait=Mock(side_effect=[False, False, True]))):
             capture._write_loop()
-        self.assertEqual(len(attempts), 7)
-        self.assertAlmostEqual(sum(call.args[0] for call in sleep.call_args_list), .63)
+        self.assertEqual(len(attempts), 14)
         self.assertEqual(capture.path.read_bytes(), original_checkpoint)
-        self.assertEqual(self.source.stopped, 1)
-        self.assertEqual(capture.health()['state'], 'failed')
-        diagnostic = json.loads((self.folder / 'input-capture-diagnostic.json').read_text(encoding='utf-8'))
-        self.assertEqual(diagnostic['replace_attempts'], 7)
-        self.assertEqual(diagnostic['winerror'], 5)
-        self.assertEqual(diagnostic['confirmed_until_seconds'], 1.5)
+        self.assertEqual(self.source.stopped, 0)
+        self.assertEqual(capture.health()['state'], 'recording')
+        self.assertFalse((self.folder / 'input-capture-diagnostic.json').exists())
         # A crash here must ignore the appended but uncheckpointed journal tail.
         recovered_folder = self.folder / 'crash-copy'
         recovered_folder.mkdir()
@@ -115,12 +113,59 @@ class CheckpointRetryTests(unittest.TestCase):
             shutil.copy2(path, recovered_folder / path.name)
         recovered = input_capture.recover_capture(recovered_folder, duration=5)
         self.assertEqual(recovered['intervals'], [])
-        # A live orderly stop may preserve real events still held by the collector.
+        self.tap('B', 4, 4.1)
         result = capture.stop(duration=5)
-        self.assertEqual(result['state'], 'failed')
+        self.assertEqual(result['state'], 'complete')
         self.assertEqual([(i['code'], i['start'], i['end']) for i in result['intervals']],
-                         [('A', 1, 1.1), ('W', 1.2, 1.5)])
-        self.assertTrue(any(g['start'] == 1.5 and g['end'] == 5 for g in result['gaps']))
+                         [('A', 1, 1.1), ('B', 4, 4.1)])
+        self.assertEqual([row['code'] for row in self.interval_rows(capture)], ['A', 'B'])
+
+    def test_a_failed_log_append_leaves_no_half_row_and_is_written_next_round(self):
+        capture = self.collector()
+        self.tap('A', 1, 1.1)
+        size = capture.journal_path.stat().st_size
+        with patch.object(input_capture.os, 'fsync', side_effect=OSError(5, 'synthetic device error')):
+            with self.assertRaises(OSError):
+                capture._flush()
+        self.assertEqual(capture.journal_path.stat().st_size, size)
+        self.tap('B', 2, 2.1)
+        result = capture.stop(duration=3)
+        self.assertEqual(result['state'], 'complete')
+        self.assertEqual([(i['code'], i['start'], i['end']) for i in result['intervals']],
+                         [('A', 1, 1.1), ('B', 2, 2.1)])
+        self.assertEqual([row['code'] for row in self.interval_rows(capture)], ['A', 'B'])
+
+    def test_a_record_that_cannot_be_read_is_left_untouched_by_recovery(self):
+        capture = self.collector()
+        self.tap('A', 1, 1.1)
+        capture._flush()
+        before = capture.path.read_bytes(), capture.journal_path.read_bytes()
+        with patch.object(Path, 'read_text', side_effect=denied(32)):
+            with self.assertRaises(OSError):
+                input_capture.recover_capture(self.folder, duration=5)
+        self.assertEqual((capture.path.read_bytes(), capture.journal_path.read_bytes()), before)
+
+    def test_final_write_asks_again_while_the_file_is_held(self):
+        capture = self.collector()
+        self.tap('A', 1, 1.1)
+        replace = os.replace
+        held = [True]
+
+        def blocked(temp, destination):
+            if destination == capture.path and held[0]:
+                raise denied()
+            return replace(temp, destination)
+
+        def release(seconds):
+            if seconds >= 1:
+                held[0] = False
+
+        with patch.object(input_capture.os, 'replace', side_effect=blocked), \
+                patch.object(input_capture.time, 'sleep', side_effect=release):
+            result = capture.stop(duration=3)
+        self.assertEqual(result['state'], 'complete')
+        self.assertEqual(json.loads(capture.path.read_text(encoding='utf-8'))['intervals'][0]['code'], 'A')
+        self.assertEqual([row['code'] for row in self.interval_rows(capture)], ['A'])
 
     @unittest.skipUnless(os.name == 'nt', 'Windows file sharing semantics')
     def test_real_windows_reader_lock_does_not_stop_capture_or_duplicate_journal(self):

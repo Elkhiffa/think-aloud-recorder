@@ -8,7 +8,7 @@ A think-aloud recorder for game UX research on Windows: record gameplay with you
 
 [简体中文](README.md) | English
 
-[Download](https://github.com/Elkhiffa/think-aloud-recorder/releases/latest) · [Install the analysis skills](docs/agent-integration.md#skill-安装与更新) · [Changes in 0.11.2](docs/changes-2026-11-10.md)
+[Download](https://github.com/Elkhiffa/think-aloud-recorder/releases/latest) · [Install the analysis skills](docs/agent-integration.md#skill-安装与更新) · [Changes in 0.12.1](docs/changes-2026-12-25.md)
 
 </div>
 
@@ -19,7 +19,7 @@ A think-aloud recorder for game UX research on Windows: record gameplay with you
 - **Review**: each session opens in its own review window: the video, a word-level transcript that follows playback, and, if enabled, a timeline of keyboard, mouse and gamepad input. Once an agent has organized the session, a **Problems** tab groups its findings by type (confusion, obstacle, operation cost, negative feedback, bug, other; a bug also stays under its own type) and an **Experience events** tab walks through it event by event; both filter by type and every time jumps the video.
 - **Organize**: the desk window lists every session of a game with its state and problem mix, and shows the insight reports an agent writes into the library, with every quote linked back to the moment it was said.
 
-The recorder has no built-in AI. Analysis is done by an external agent (Codex or Claude) using the two skills in this repository; the recorder keeps the raw material and checks the citations in the reports.
+The recorder has no built-in AI. Analysis is done by an external agent (Codex or Claude) using the skills in this repository; the recorder keeps the raw material and checks the citations in the reports.
 
 ## Getting started
 
@@ -32,12 +32,15 @@ The recorder asks for administrator rights when it starts, so it can record keyb
 
 ## After recording: the analysis skills
 
-Two skills in [`skills/`](skills) turn sessions into analysis:
+Three skills in [`skills/`](skills) turn sessions into analysis:
 
 - [`think-aloud-judgments`](skills/think-aloud-judgments): organizes one session into traceable judgment instances (when it was said, which moment it refers to, which screen, and the evidence).
 - [`think-aloud-insight`](skills/think-aloud-insight): works across sessions. It files instances under the issue tree and, from an analysis brief you confirm, writes an insight report in which every claim cites its evidence.
+- [`think-aloud-export`](skills/think-aloud-export): writes one session's bugs and experience problems, with screenshots, into a new draft spreadsheet in your own POPO space. It never writes to anyone else's sheet. It needs `popo-cli`.
 
-**Install them once** from the app: the first-run step **准备分析** (prepare analysis) downloads the text recognition component and installs both skills in one click, and can create a 燕云十六声 project with its interface rules ready. On a computer already set up, use Settings → 通用 → 记录方法 → **安装分析 skill**, which copies both skills, which ship with the app, into the skill folders of the agents you have (`%USERPROFILE%\.claude\skills` for Claude Code, `%USERPROFILE%\.codex\skills` for Codex), backing up any older copy first. Click it again after an app update to sync them. Manual steps are in [Skill install and update](docs/agent-integration.md#skill-安装与更新).
+For a playtest, **复制直出指令** (copy the direct prompt) next to the latest session covers the whole way: the agent waits for the transcript, organizes the session and exports the draft sheet without further questions. It works for any game.
+
+**Install them once** from the app: the first-run step **准备分析** (prepare analysis) downloads the text recognition component and installs the skills in one click, and can create a 燕云十六声 project with its interface rules ready (ticked by default; untick it for any other game). On a computer already set up, use Settings → 通用 → 记录方法 → **安装分析 skill**, which copies the skills, which ship with the app, into the skill folders of the agents you have (`%USERPROFILE%\.codemaker\skills` for CodeMaker, `%USERPROFILE%\.claude\skills` for Claude Code, `%USERPROFILE%\.codex\skills` for Codex), backing up any older copy first. Installed copies are synced automatically after an app update. Manual steps are in [Skill install and update](docs/agent-integration.md#skill-安装与更新).
 
 Context tracks and interface path recognition need local text recognition: download the **识别组件** (about 65 MB, pinned packages from files.pythonhosted.org) in Settings → 通用 once; it is kept across updates.
 
@@ -51,6 +54,7 @@ The app checks GitHub for a new release once after it opens and shows a dot on t
 
 - Recordings, transcripts and analysis stay in your library folder on your computer.
 - Cloud transcription uploads only the microphone track, and only when you choose it. The API key is encrypted with Windows DPAPI for the current user.
+- Input recording is off by default. When it is on, every key pressed in any window during a recording is saved with that session on your computer, including anything you type outside the game. Do not enter passwords while recording.
 - The recorder never uploads anything silently.
 
 ## Building from source

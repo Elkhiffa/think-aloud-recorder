@@ -5,6 +5,8 @@
   title          新表标题
   sheet_name     sheet 名（同公共表的 sheet 名）
   header_rows    [[...], ...]  表头及其上方的行，按原样逐行写入
+  node_row       表头下面的一条节点行：这段文字写在 A 列，整行合并；可省略。有它时 rows 从它下面一行开始
+  node_span      节点行合并几列，默认合并到最后一列
   col_widths     {"列号": 像素}  可省略；调不成的只记警告
   dropdowns      {"列号": ["选项", ...]}  有固定取值的列，给数据行加下拉
   rows           [{"cells": {"列号": "文字"}, "images": {"列号": "本地图片路径"},
@@ -73,7 +75,8 @@ def main():
     sheet_id = sheet['sheetId']
     if spec.get('sheet_name') and sheet['title'] != spec['sheet_name']:
         table(doc, 'workbook.renameSheet', {'sheetId': sheet_id, 'newName': spec['sheet_name']})
-    first = len(header_rows)
+    head = len(header_rows)
+    first = head + (1 if spec.get('node_row') else 0)
     need = first + len(rows) + 5
     if sheet.get('rowCount', 0) < need:
         table(doc, 'sheet.insertRows', {'sheetId': sheet_id, 'startRowIndex': sheet.get('rowCount', 0), 'count': min(1000, need - sheet.get('rowCount', 0))})
@@ -89,7 +92,9 @@ def main():
 
     cells = []
     for r, values in enumerate(header_rows):
-        cells += [{'row': r, 'col': c, 'value': value, 'style': {'bold': r == first - 1}} for c, value in enumerate(values) if value not in (None, '')]
+        cells += [{'row': r, 'col': c, 'value': value, 'style': {'bold': r == head - 1}} for c, value in enumerate(values) if value not in (None, '')]
+    if spec.get('node_row'):
+        cells.append({'row': head, 'col': 0, 'value': str(spec['node_row'])})
     dropdowns = {int(col): items for col, items in (spec.get('dropdowns') or {}).items() if items}
     for i, row in enumerate(rows):
         r = first + i
@@ -102,6 +107,12 @@ def main():
         cells += [{'row': r, 'col': c, 'value': value, 'style': {'wrap': 'wrap', 'verticalAlign': 'top'}} for c, value in filled.items() if value not in (None, '')]
     for start in range(0, len(cells), BATCH):
         table(doc, 'sheet.batchSetCells', {'sheetId': sheet_id, 'cells': cells[start:start + BATCH]})
+
+    if spec.get('node_row'):
+        try:  # Cosmetic: an unmerged marker row still pastes into the team sheet as one cell.
+            table(doc, 'sheet.mergeCells', {'sheetId': sheet_id, 'row': head, 'col': 0, 'rowCount': 1, 'colCount': int(spec.get('node_span') or columns)})
+        except SystemExit as error:
+            warnings.append(f'节点行没合并成：{str(error)[-120:]}')
 
     failures, uploaded, image_cells = [], 0, []
     height = int(spec.get('image_height') or 120)

@@ -5,10 +5,12 @@ the recorder's own session list and delegate every action back to DesktopService
 locks, background jobs and close guards stay in one place. Both windows follow the main window's
 current game: `rebind` swaps the library without recreating the window.
 """
+import ctypes
 import json
 import math
 from pathlib import Path
 import threading
+import time
 
 from insight_runtime import InsightAPI
 
@@ -19,7 +21,8 @@ INSTANCE_FIELDS = ('id', 'event_id', 'kind', 'design_defect', 'secondary_defect'
 DESK_METHODS = ('ready', 'get_overview', 'read_report', 'add_feedback', 'set_cover', 'edit_feedback', 'remove_feedback',
                 'thumbnail', 'clip', 'open_review', 'desk_state', 'session_detail', 'review_session', 'rename_session',
                 'process_session', 'package_session', 'open_folder', 'open_raw', 'recover_cloud_task', 'show_in_insight',
-                'get_layout', 'save_layout', 'take_focus', 'set_acceptance')
+                'get_layout', 'save_layout', 'take_focus', 'set_acceptance', 'front_windows', 'set_game_windows',
+                'locate', 'clipboard_code', 'set_follow', 'follow_state')
 LAYOUT_KEYS = ('sessions', 'insight')
 _LAYOUT_LOCK = threading.Lock()
 
@@ -34,6 +37,94 @@ def _error(error):
 
 def _valid_ratio(ratio):
     return type(ratio) in (int, float) and math.isfinite(ratio) and .05 <= ratio <= .95
+
+
+# ---- 定位码 on the clipboard (format: export_rows.parse_code) ----
+def read_clipboard(last_sequence=None):
+    """(sequence, text or None). Text is read only when the clipboard changed since last_sequence, holds Unicode
+    text and is short enough to be one sheet cell; a clipboard held by another program reads as unchanged."""
+    from ctypes import wintypes
+    from export_rows import LOCATE_MAX_TEXT
+    user = ctypes.WinDLL('user32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    user.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    user.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user.OpenClipboard.argtypes = [wintypes.HWND]
+    user.GetClipboardData.argtypes = [wintypes.UINT]
+    user.GetClipboardData.restype = wintypes.HANDLE
+    kernel.GlobalSize.argtypes = [wintypes.HGLOBAL]
+    kernel.GlobalSize.restype = ctypes.c_size_t
+    kernel.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel.GlobalLock.restype = ctypes.c_void_p
+    kernel.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    sequence = int(user.GetClipboardSequenceNumber())
+    if sequence == last_sequence or not user.IsClipboardFormatAvailable(13):  # CF_UNICODETEXT
+        return sequence, None
+    if not user.OpenClipboard(None):
+        return last_sequence, None  # Held by the program writing it: look again on the next tick.
+    try:
+        handle = user.GetClipboardData(13)
+        size = kernel.GlobalSize(handle) if handle else 0
+        if not size or size > (LOCATE_MAX_TEXT + 1) * 2:
+            return sequence, None
+        pointer = kernel.GlobalLock(handle)
+        if not pointer:
+            return sequence, None
+        try:
+            return sequence, ctypes.wstring_at(pointer, size // 2).split('\0', 1)[0]
+        finally:
+            kernel.GlobalUnlock(handle)
+    finally:
+        user.CloseClipboard()
+
+
+class ClipboardFollower:
+    """跟随剪贴板: every `interval` seconds look at the clipboard; a newly copied 定位码 opens its moment once.
+
+    Off until started; what was on the clipboard when following started does not count. Text that is not a code is
+    dropped at once. `jump(code)` returns the bridge response; the outcome is kept for the window to show."""
+
+    def __init__(self, jump, reader=read_clipboard, interval=.5):
+        self._jump, self._reader, self._interval = jump, reader, interval
+        self._lock = threading.Lock()
+        self._stop = None
+        self._events = 0
+        self._last = None
+
+    def state(self):
+        with self._lock:
+            return dict(on=self._stop is not None, events=self._events, last=dict(self._last) if self._last else None)
+
+    def start(self):
+        with self._lock:
+            if self._stop is not None:
+                return
+            self._stop = stop = threading.Event()
+        threading.Thread(target=self._run, args=(stop, self._reader(None)[0]), name='clipboard-follow', daemon=True).start()
+
+    def stop(self):
+        with self._lock:
+            stop, self._stop = self._stop, None
+        if stop is not None:
+            stop.set()
+
+    def _run(self, stop, sequence):
+        from export_rows import find_code
+        jumped = None
+        while not stop.wait(self._interval):
+            sequence, text = self._reader(sequence)
+            code = find_code(text) if text else None
+            if code is None or code == jumped:
+                continue
+            jumped = code
+            self.open(code)
+
+    def open(self, code):
+        response = self._jump(code)  # DeskAPI.locate: failures come back as {'ok': False, 'error': ...}
+        outcome = dict(code=code, ok=response.get('ok') is True, error=response.get('error', ''))
+        with self._lock:
+            self._events += 1
+            self._last = dict(outcome, at=time.time())
 
 
 class DeskAPI:
@@ -196,6 +287,53 @@ class DeskAPI:
         except Exception as error:
             return _error(error)
 
+    # ---- 定位: a row of an exported sheet back to its moment ----
+    def locate(self, code):
+        """Path 1: a 定位码 pasted into the 定位 box (or picked up by 跟随剪贴板) opens review at that moment."""
+        try:
+            from export_rows import parse_code
+            ident, at = parse_code(code)
+            try:
+                session = self._service._session(ident)
+            except ValueError:
+                raise ValueError('当前游戏的资料库里没有场次 ' + ident + '。如果是别的游戏的表，请先在主窗口切到那个游戏。') from None
+            duration = (session.meta.get('media') or {}).get('duration')
+            if type(duration) in (int, float) and at > duration + 1:
+                raise ValueError(f'定位码的时间超出了这一场的长度（{int(duration // 60)} 分 {int(duration % 60)} 秒）。')
+        except Exception as error:
+            return _error(error)
+        return self._service.review_at(ident, at, locate=True)
+
+    def clipboard_code(self):
+        """Path 1: Ctrl+G prefills the box when the clipboard holds a code; nothing else on the clipboard crosses."""
+        from export_rows import find_code
+        return _ok(find_code(self._read_clipboard()[1] or ''))
+
+    _read_clipboard = staticmethod(read_clipboard)
+
+    def _follower(self):
+        follower = getattr(self, '_follow', None)
+        if follower is None:
+            follower = self._follow = ClipboardFollower(self.locate, self._read_clipboard)
+        return follower
+
+    def set_follow(self, on):
+        """Path 1: 跟随剪贴板 on or off; it stays off until turned on, and stops when the window closes."""
+        if type(on) is not bool:
+            return _error(ValueError('跟随剪贴板只能开或关。'))
+        follower = self._follower()
+        follower.start() if on else follower.stop()
+        return _ok(follower.state())
+
+    def follow_state(self):
+        return _ok(self._follower().state())
+
+    def _window_closed(self):
+        """The window closed: following the clipboard ends with it."""
+        follower = getattr(self, '_follow', None)
+        if follower is not None:
+            follower.stop()
+
     def review_session(self, ident):
         return self._service.open_review(ident)
 
@@ -204,6 +342,12 @@ class DeskAPI:
 
     def set_acceptance(self, ident, on, target=''):
         return self._service.set_acceptance(ident, on, target)
+
+    def front_windows(self, ident):
+        return self._service.front_windows(ident)
+
+    def set_game_windows(self, ident, windows):
+        return self._service.set_game_windows(ident, windows)
 
     def process_session(self, ident):
         return self._service.process_session(ident)

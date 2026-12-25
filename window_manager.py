@@ -70,6 +70,8 @@ class WindowManager:
         self._shutdown_thread = None
         self._viewers = {}
         self._desks = {}  # 'sessions' / 'insight' -> (window, api, chrome)
+        self._located = None  # (window, chrome, session folder): the one review that 定位 reuses
+        self._picker = None  # the one open window/display chooser
         self._viewer_changed = threading.Condition(self._lock)
         self._main_gone = threading.Event()
         self._updating = False
@@ -284,9 +286,22 @@ class WindowManager:
             pass
         return options
 
-    def open_review(self, session, initial_time=None, focus=None):
+    def open_review(self, session, initial_time=None, focus=None, locate=False):
+        """`locate`: 定位 / 跟随剪贴板 checks a sheet row by row, so its reviews share one window — the same session
+        seeks in place and comes forward, another session replaces it. Other entries keep one window per click."""
         with self._lock:
             if self._updating:raise RuntimeError('应用正在退出以完成更新。')
+            located = self._located if locate else None
+        if located is not None:
+            window, chrome, folder = located
+            if folder == session.path.resolve():
+                window.evaluate_js('window.reviewSeek&&window.reviewSeek(%s)' % float(initial_time))
+                try:
+                    chrome.bring_to_front()
+                except Exception:
+                    pass  # Cosmetic: the review has already moved to the moment.
+                return {'ready': True}
+            window.destroy()
         from review_runtime import ReviewAPI, prepare_window
         page, payload = prepare_window(self.service.root, session, initial_time, focus)
         api = ReviewAPI(session.path, payload, self.service.root / 'state/review-layout.json')
@@ -300,10 +315,14 @@ class WindowManager:
             self._bind_chrome(chrome, window)
             with self._lock:
                 self._viewers[window.uid] = window
+                if locate:
+                    self._located = (window, chrome, session.path.resolve())
 
             def closed():
                 with self._viewer_changed:
                     self._viewers.pop(window.uid, None)
+                    if self._located is not None and self._located[0] is window:
+                        self._located = None
                     self._viewer_changed.notify_all()
                 page.unlink(missing_ok=True)
             window.events.closed += closed
@@ -341,6 +360,41 @@ class WindowManager:
         if api._error:
             raise RuntimeError(api._error)
         return {'ready': True}
+
+    def open_picker(self, kind, current=''):
+        """A window of its own for choosing the game window or the display from pictures of them."""
+        with self._lock:
+            if self._updating:raise RuntimeError('应用正在退出以完成更新。')
+            previous = self._picker
+        if previous is not None:
+            try:
+                previous.destroy()
+            except Exception:
+                pass  # already closed by the user
+
+        def picked(value):
+            import json
+            self.main.evaluate_js('window.capturePicked&&window.capturePicked(%s,%s)' % (json.dumps(kind), json.dumps(value)))
+
+        from capture_picker import PickerAPI
+        api = PickerAPI(kind, current, picked)
+        window = self.webview.create_window(
+            '选择游戏窗口' if kind == 'window' else '选择显示器', url=(self.service.root / 'ui' / 'picker.html').as_uri(),
+            js_api=api, **self._review_window_options(), min_size=(560, 540),
+            frameless=False, resizable=True, background_color='#f3ede1')
+        api._window = window
+        with self._lock:
+            self._picker = window
+            self._viewers[window.uid] = window
+
+        def closed():
+            with self._viewer_changed:
+                self._viewers.pop(window.uid, None)
+                if self._picker is window:
+                    self._picker = None
+                self._viewer_changed.notify_all()
+        window.events.closed += closed
+        return {'opened': True}
 
     @staticmethod
     def _chrome_for(api):
@@ -410,6 +464,7 @@ class WindowManager:
                 self._desks[tab] = (window, api, chrome)
 
             def closed():
+                api._window_closed()
                 with self._viewer_changed:
                     self._viewers.pop(window.uid, None)
                     if self._desks.get(tab, (None,))[0] is window:

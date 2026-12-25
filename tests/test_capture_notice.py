@@ -63,7 +63,7 @@ class CaptureNoticeTests(unittest.TestCase):
         """触发路径：系统状况 → 录制中进程被结束 → 下次启动恢复场次 → 标记要保留 → 不修恢复后的新场次会被误报"""
         now = [100.]
         capture = InputRecorder(self.folder, lambda: SimpleNamespace(start=lambda callback: None, stop=lambda: None),
-                                clock=lambda: now[0], flush_interval=1000, recording_scope='all', block_check=True)
+                                clock=lambda: now[0], flush_interval=1000, block_check=True)
         capture.start()
         capture._flush()
         capture._writer_stop.set()
@@ -76,7 +76,7 @@ class CaptureNoticeTests(unittest.TestCase):
         """触发路径：用户 → 主窗口录制一场只用手柄 → 回看窗口打开 → 检查已做过 → 不修每场新手柄场次都会误报"""
         now = [100.]
         capture = InputRecorder(self.folder, lambda: SimpleNamespace(start=lambda callback: None, stop=lambda: None),
-                                clock=lambda: now[0], flush_interval=1000, recording_scope='all', block_check=True)
+                                clock=lambda: now[0], flush_interval=1000, block_check=True)
         capture.start()
         capture.stop(duration=10)
         self.assertNotIn('capture_notice', input_payload(self.folder, dict(media=dict(duration=10))))

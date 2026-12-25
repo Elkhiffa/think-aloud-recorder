@@ -61,29 +61,23 @@ test('saved identifiers and model capability never substitute for backend readin
   state.accept(snapshot());state.requestPending=true;assert.equal(state.canStart,false);
 });
 
-test('operation capture is opt-in, saved per preset, and cleared on full-screen selection',()=>{
+test('operation capture is opt-in, saved per preset, and kept when the whole screen is recorded',()=>{
   const state=new State();state.accept(snapshot());state.openDraft('new');
   assert.equal(state.draft.record_inputs,false);
   state.updateDraft('record_inputs',true);assert.equal(state.presetPayload().record_inputs,true);
-  state.updateDraft('source','整个显示器');assert.equal(state.draft.record_inputs,false);
-  state.updateDraft('record_inputs',true);assert.equal(state.draft.record_inputs,false);
-  state.updateDraft('source','游戏窗口');assert.equal(state.draft.record_inputs,false);
+  state.updateDraft('source','整个显示器');assert.equal(state.draft.record_inputs,true);
+  state.updateDraft('source','游戏窗口');assert.equal(state.draft.record_inputs,true);
   state.cancelDraft();assert.equal(state.saved.record_inputs,undefined);
-  state.accept(snapshot({config:{...snapshot().config,record_inputs:true}}));state.openDraft('edit');
-  assert.equal(state.draft.record_inputs,true);
   state.accept(snapshot({config:{...snapshot().config,source:'整个显示器',record_inputs:true}}));state.openDraft('edit');
-  assert.equal(state.draft.record_inputs,false,'legacy inconsistent settings cannot activate screen-wide capture');
+  assert.equal(state.draft.record_inputs,true);
 });
 
-test('wizard explains input capture boundary and does not enable it while selecting devices',async()=>{
+test('the operation capture switch follows the draft whichever range is recorded',async()=>{
   const f=await fixture();f.elements.get('settingsButton').onclick();
   const toggle=f.elements.get('recordInputs');assert.equal(toggle.checked,false);assert.equal(toggle.disabled,false);
   toggle.checked=true;toggle.onchange();assert.equal(f.run('store.draft.record_inputs'),true);
   const source=f.elements.get('source');source.value='整个显示器';source.listeners.change();
-  assert.equal(toggle.disabled,true);assert.equal(toggle.checked,false);
-  assert.match(f.elements.get('inputRecordingHint').textContent,/“游戏窗口”.*操作记录/);
-  source.value='游戏窗口';source.listeners.change();assert.equal(toggle.disabled,false);assert.equal(toggle.checked,false);
-  assert.equal(f.elements.get('inputRecordingHint').textContent,'','an available switch needs no explanation');
+  assert.equal(toggle.disabled,false);assert.equal(toggle.checked,true);
   assert.equal(f.calls.some(call=>call.name==='start_recording'),false);
 });
 
@@ -266,7 +260,7 @@ function toStep(f,key){
   assert.equal(f.run('currentStepKey()'),key);
 }
 const GENERAL_KEYS=['source','monitor','mic','preset','language','transcription_provider','record_inputs'];
-const GAME_PAYLOAD_KEYS=['name','game','window','vault','hotword_manual','game_hotword_files','expected_vocabulary_revision','confirmed_vault'];
+const GAME_PAYLOAD_KEYS=['name','game','window','vault','hotword_manual','game_hotword_files','playtest_of','playtest_target','expected_vocabulary_revision','confirmed_vault'];
 const mergeFiles=(general,game)=>{const seen=new Set();return [...general,...game].filter(file=>file&&!seen.has(file.id)&&seen.add(file.id));};
 async function settle(){for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));}
 async function fixture(initial=snapshot()) {

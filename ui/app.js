@@ -107,6 +107,16 @@ function render(){renderHome();renderGames();renderLast();renderInsight();if(sto
 // What the ready record block lists under 已就绪: the target and the microphone (with input capture when on).
 function readyLines(){const c=store.saved,list=store.readiness?.notices||[],noMic=list.some(n=>n.code==='MIC_UNAVAILABLE');const notices=list.map(n=>n.message).filter(Boolean);return [c.source==='整个显示器'?'整个显示器 · '+deviceLabel('monitor',c.monitor):'游戏窗口 · '+deviceLabel('window',c.window),...(noMic?[]:['麦克风'+(c.record_inputs?' · 操作记录':'')]),...notices];}
 function liveSummary(){const c=store.saved;return [c.source==='整个显示器'?'录整个显示器':'只录游戏窗口',String(c.preset||'').split(' ').pop(),c.record_inputs?'操作记录中':'',providerNames[c.transcription_provider]||''].filter(Boolean).join('　');}
+// Recording goes wrong quietly; the recorder sits on a second screen, so what is wrong takes the whole right side.
+const liveAlertNotes={'画面正在丢帧':'游戏或电脑正忙，录下的画面会卡顿。录像和操作记录都在继续。','画面持续全黑':'录到的画面是黑的。看一下游戏有没有最小化，录制范围选的是不是这块屏幕。',
+ '有手柄没接进操作记录':'有一个手柄打不开，它的按键不会被记下。重新插一下这个手柄；键鼠和录像都在继续。','操作记录暂时存不进硬盘':'记录还留在内存里，能写入时会补上。看一下保存盘是否还连着、有没有满。'};
+function liveAlerts(){
+ const a=store.activity,status=a.status||'',list=[];
+ if(status.startsWith('录制中 · '))status.slice(6).split(' · ').forEach(name=>list.push([name,liveAlertNotes[name]||(/操作记录/.test(name)?a.detail:'')]));
+ else if(/中断|异常|失败/.test(status))list.push([status,a.detail]);
+ if(microphoneWarning)list.push(['超过 2 分钟没有收到麦克风声音','如果你正在说话，看一下麦克风的静音键、连接和所选设备。录像仍在继续。']);
+ return list;
+}
 function renderHome(){
  const a=store.activity,r=store.readiness,recording=store.recording;
  syncMicrophoneVisibility();
@@ -116,8 +126,7 @@ function renderHome(){
  const errors=Array.isArray(r.errors)?r.errors:[];
  let label=store.presets.length?'':'先在设置里添加一个游戏',button='开始录制';
  if(recording){
-  label=/中断|异常|失败/.test(a.status||'')?a.status:'';
-  if(microphoneWarning)label=(/中断|异常/.test(label)?label+'；':'')+'超过 2 分钟未检测到麦克风声音';
+  label='';
   button=store.saved.transcription_provider==='later'?'结束并保存':'结束录制';
  }else if(foreground){
   label=a.status||'正在处理';button=a.kind==='starting'?'正在开始…':a.kind==='saving'?'正在保存…':'正在处理…';
@@ -157,12 +166,31 @@ function renderHome(){
  show('jobDetail',cancelPending||closing||foreground&&!!a.detail);
  setText('jobDetail',cancelPending?'更新助手尚未确认取消，请在设置的“版本与更新”里重试取消。':closing?'正在保存并等待现有整理完成，完成后此窗口会自动关闭。':foreground?a.detail:'');
  // Recording: only what is glanced at from a second monitor.
- show('livePrompt',recording);setText('liveSummary',recording?liveSummary():'');
+ const alerts=recording&&!closing?liveAlerts():[];
+ $('#liveAlert').innerHTML=alerts.map(([title,note])=>'<div><h2 class="live-title">'+escapeHTML(title)+'</h2>'+(note?'<p>'+escapeHTML(note)+'</p>':'')+'</div>').join('');
+ show('liveAlert',alerts.length>0);show('livePrompt',recording&&!alerts.length);setText('liveSummary',recording?liveSummary():'');
  show('lastSection',!recording);show('insightSection',!recording&&!alerting&&!!store.snapshot?.sessions?.length);
  // The alert takes the cards' place; the desk stays one click away in the footer.
  show('footDesk',!recording&&alerting);
 }
+// 跑测验收: one game entry serves many runs, so what this run checks is typed here, not in the settings.
+function renderRunTarget(){
+ const on=!!store.saved.playtest_of,input=$('#runTargetInput');show('runTarget',on);if(!on)return;
+ input.disabled=!store.connected;
+ if(document.activeElement!==input)input.value=store.saved.playtest_target||'';
+}
+// Typed, then straight to 开始录制: the save must not lock the record button under the click, and the run must start with it.
+let runTargetSave=Promise.resolve();
+function saveRunTarget(){
+ const input=$('#runTargetInput'),value=input.value.trim();
+ if(!store.saved.playtest_of||value===(store.saved.playtest_target||''))return runTargetSave;
+ runTargetSave=runTargetSave.then(()=>api('set_playtest_target',value)).then(()=>freshPoll()).catch(error=>reportError(error.message||'跑测目标没有保存。'));
+ return runTargetSave;
+}
+$('#runTargetInput').addEventListener('change',saveRunTarget);
+$('#runTargetInput').addEventListener('keydown',event=>{if(event.key==='Enter')event.target.blur();});
 function renderGames(){
+ renderRunTarget();
  const signature=JSON.stringify([store.presets.map(p=>[p.id,p.name]),store.activeId,store.recording]);if(signature===gamesSignature)return;gamesSignature=signature;
  if(store.recording){const active=store.presets.find(p=>p.id===store.activeId);$('#gameTabs').innerHTML=`<span class="g on">${escapeHTML(active?.name||'')}</span><span class="g lock">录制中不能切换游戏</span>`;return;}
  $('#gameTabs').innerHTML=store.presets.map(p=>`<a href="#" class="g${p.id===store.activeId?' on':''}" data-game="${escapeHTML(p.id)}"${p.id===store.activeId?' aria-current="page"':''}>${escapeHTML(p.name)}</a>`).join('')+'<span class="more hidden" id="gamesMore"><button type="button" class="g more-toggle" id="gamesMoreButton" aria-haspopup="menu" aria-expanded="false" aria-controls="gamesMoreMenu">更多</button><span class="more-menu hidden" id="gamesMoreMenu" role="menu" aria-label="其他游戏"></span></span><a href="#" class="g add" data-game-add title="新游戏" aria-label="新游戏">＋ 新增</a>';
@@ -198,7 +226,9 @@ function pipeline(s,job,kind,p){
   [transcribed?'done':kind==='failed'?'fail':saved?'now':'',transcribed?'已转写':kind==='failed'?'转写失败':job?(job.state==='queued'?'等待转写':'转写中'):'待转写'],
   [!transcribed?'':ps==='processing'?'now':failedPre?'fail':'now',!transcribed?'待整理':ps==='processing'?'整理中':failedPre?(p.label||'整理未完成'):'待整理']];
  const list='<ul class="steps">'+steps.map(([c,t])=>`<li class="${c}">${escapeHTML(t)}</li>`).join('')+'</ul>';
- const handoff=transcribed&&ps!=='processing'?`<div class="handoff"><button class="btn solid" data-copy-handoff="${escapeHTML(s.id)}">复制整理指令</button><p>粘贴给 CodeMaker、Codex 或 Claude。整理完成后，问题数和原话会出现在这里。</p></div>`:'';
+ // 跑测直出 can be copied as soon as the recording is saved: the agent waits for the transcript itself.
+ const direct=saved&&ps!=='processing'&&(transcribed||kind==='processing')?`<button class="btn" data-copy-direct="${escapeHTML(s.id)}">复制直出指令</button>`:'';
+ const handoff=transcribed&&ps!=='processing'?`<div class="handoff"><button class="btn solid" data-copy-handoff="${escapeHTML(s.id)}">复制整理指令</button>${direct}<p>粘贴给 CodeMaker、Codex 或 Claude。整理完成后，问题数和原话会出现在这里。</p></div>`:direct?`<div class="handoff">${direct}</div>`:'';
  const retry=kind==='failed'||kind==='pending'&&!job?`<div class="handoff"><button class="btn" data-last-process="${escapeHTML(s.id)}">${kind==='failed'?'重试转写':'开始转写'}</button>${s.error?`<p>${escapeHTML(s.error)}</p>`:''}</div>`:'';
  return list+handoff+retry;
 }
@@ -227,7 +257,8 @@ function renderLast(){
 }
 function renderInsight(){const insight=store.snapshot?.insight||{},latest=insight.latest;setText('insightCount',insight.insights??'—');let brief=' · 还没有报告';if(latest){const d=new Date(latest.modified*1000);brief=' · 最新报告 '+(Number.isNaN(d.getTime())?latest.name:shortDate(d));}setText('insightBrief',brief);}
 async function copyHandoff(s){if(!s)return;const text=['请用 Think Aloud 的单场整理方法（think-aloud-judgments），整理这一场记录，并按单场整理交接文件验收。','场次文件夹：'+s.path,'资料库：'+store.saved.vault,...(store.snapshot?.app_dir?['软件目录（agent_cli.py 和 runtime 在这里）：'+store.snapshot.app_dir]:[]),'只整理这一场；不改议题表、对应表、界面目录、标签和反馈文件。完成后告诉我实例数、提议的新界面和拿不准的地方。'].join('\n');try{await navigator.clipboard.writeText(text);}catch(_){const area=document.createElement('textarea');area.value=text;document.body.append(area);area.select();document.execCommand('copy');area.remove();}notify('整理指令已复制，粘贴给 CodeMaker、Codex 或 Claude 即可。');}
-$('#lastSession').addEventListener('click',event=>{const review=event.target.closest('[data-last-review]');if(review){action('open_review',[review.dataset.lastReview]);return;}const copy=event.target.closest('[data-copy-handoff]');if(copy){copyHandoff(findSession(copy.dataset.copyHandoff));return;}const process=event.target.closest('[data-last-process]');if(process){const s=findSession(process.dataset.lastProcess);if(s)processSession(s);}});
+async function copyDirect(s){if(!s)return;const text=ThinkAloudDirect.instruction(s,{vault:store.saved.vault,appDir:store.snapshot?.app_dir});try{await navigator.clipboard.writeText(text);}catch(_){const area=document.createElement('textarea');area.value=text;document.body.append(area);area.select();document.execCommand('copy');area.remove();}notify('直出指令已复制，粘贴给 CodeMaker、Codex 或 Claude 即可。');}
+$('#lastSession').addEventListener('click',event=>{const review=event.target.closest('[data-last-review]');if(review){action('open_review',[review.dataset.lastReview]);return;}const copy=event.target.closest('[data-copy-handoff]');if(copy){copyHandoff(findSession(copy.dataset.copyHandoff));return;}const direct=event.target.closest('[data-copy-direct]');if(direct){copyDirect(findSession(direct.dataset.copyDirect));return;}const process=event.target.closest('[data-last-process]');if(process){const s=findSession(process.dataset.lastProcess);if(s)processSession(s);}});
 function openDesk(tab){const api=window.pywebview?.api;return api?.open_desk?action('open_desk',[tab]):action('open_insight');}
 $('#openLibrary').onclick=event=>{event.preventDefault();openDesk('sessions');};
 $('#openInsight').onclick=event=>{event.preventDefault();openDesk('insight');};
@@ -292,7 +323,7 @@ let componentSyncShown='';
 function renderComponentSync(){const s=store.snapshot?.component_sync;if(!s||s.id===componentSyncShown)return;componentSyncShown=s.id;const parts=[];if(s.skills?.length)parts.push('分析 skill 已同步到 '+s.skills.join('、'));if(s.ocr==='downloading')parts.push('识别组件正在后台下载新版本');parts.push(...(s.errors||[]));if(parts.length)notify('已更新到 '+s.version+'：'+parts.join('；')+'。');}
 function renderControls(){renderHome();renderUpdates();renderUpdateBadge();renderComponentSync();const locked=!store.connected||store.requestPending||store.busy;$('#recordButton').disabled=store.recording?(!store.connected||store.requestPending||!!store.activity.busy):!store.canStart;$('#settingsButton').disabled=!store.connected||store.requestPending||store.busy&&!sheetOpen();$('#openVault').disabled=!store.connected||store.requestPending||!store.activeId;
  const requestLocked=!store.connected||store.requestPending||saving;const conflict=store.recording||!!store.activity.busy&&store.activity.kind!=='devices';const fieldsLocked=requestLocked||conflict;
- ['game','source','target','monitor','mic','preset','language','hotwords','cloudKey'].forEach(id=>$('#'+id).disabled=fieldsLocked);
+ ['game','source','target','monitor','mic','preset','language','hotwords','cloudKey','playtestOn','playtestTarget'].forEach(id=>$('#'+id).disabled=fieldsLocked);$('#playtestOf').disabled=fieldsLocked||sheetMode==='settings';
  $$('[data-provider]').forEach(button=>button.disabled=fieldsLocked);renderInputRecording(fieldsLocked);
  ['chooseVault','chooseHotwordFiles','chooseGameHotwordFiles','chooseLibrary','deleteGame','existingModel','modelLocation','verifyCloud','reconnectEngine'].forEach(id=>$('#'+id).disabled=locked||saving);
  $('#refreshDevices').disabled=locked||saving||deviceInventory().state==='running';
@@ -303,7 +334,7 @@ function renderControls(){renderHome();renderUpdates();renderUpdateBadge();rende
 $('#methodButton').onclick=()=>showDialog('让想法跟上体验','<div class="method-content">'+$('#methodContent').innerHTML+'</div>');
 $('#methodLink').onclick=()=>showDialog('让想法跟上体验','<div class="method-content">'+$('#methodContent').innerHTML+'</div>');
 // No microphone (user decision 2026-10-24): recording picture and input only is allowed after one confirmation.
-$('#recordButton').onclick=()=>{if(store.recording)action('stop_recording');else if(store.canStart){if((store.readiness?.notices||[]).some(n=>n.code==='MIC_UNAVAILABLE'))showDialog('没有检测到麦克风','<p>这一场只会录下画面和操作记录，没有口述，也不会转写。</p><p>要记录口述，请先连接麦克风再开始录制。</p>',[{label:'只录画面和操作',primary:true,run:()=>action('start_recording',[{without_microphone:true}])}]);else action('start_recording',[store.startPayload()]);}};
+$('#recordButton').onclick=async()=>{await saveRunTarget();if(store.recording)action('stop_recording');else if(store.canStart){if((store.readiness?.notices||[]).some(n=>n.code==='MIC_UNAVAILABLE'))showDialog('没有检测到麦克风','<p>这一场只会录下画面和操作记录，没有口述，也不会转写。</p><p>要记录口述，请先连接麦克风再开始录制。</p>',[{label:'只录画面和操作',primary:true,run:()=>action('start_recording',[{without_microphone:true}])}]);else action('start_recording',[store.startPayload()]);}};
 $('#openVault').onclick=()=>action('open_folder');
 $('#settingsButton').onclick=()=>{if(sheetOpen())return;openSheet(store.presets.length?'settings':'first','game');};
 $('#alertMore').onclick=()=>showDialog('录制条件尚未满足','<ol class="alert-list">'+currentBlockers.map(message=>'<li>'+escapeHTML(message)+'</li>').join('')+'</ol>');
@@ -341,6 +372,7 @@ function layoutSheet(){
  show('deviceBar',current==='game'||current==='general');show('panelMethod',current==='method');show('panelPrepare',current==='prepare');show('panelGeneral',current==='general');show('panelGame',current==='game'||current==='vault');
  $('#panelGeneral').classList.toggle('wizard',!settings);
  $$('#panelGame [data-in]:not([data-in="game-layout"])').forEach(field=>{const key=field.dataset.in;field.classList.toggle('hidden',current==='vault'?key!=='game-vault':!settings&&(key==='game-vault'||key==='game-delete'));});
+ if(current==='game')renderPlaytest();
  if(settings&&current==='game'){const key=store.activeId;if(key!==layoutKey){layoutKey=key;refreshLayout();}else renderLayout(layoutStatus);}else show('layoutField',false);
  $('#wizardBody').scrollTop=0;renderSheetFoot();renderUpdateBadge();renderGeneralNav();
  if(current==='game')$('#game').focus({preventScroll:true});
@@ -384,8 +416,22 @@ $('#generalNav').addEventListener('click',event=>{const link=event.target.closes
 $('#wizardBody').addEventListener('scroll',()=>{if(Date.now()>generalNavJump&&!$('#generalNav').classList.contains('hidden'))markGeneralSection();});
 if(typeof ResizeObserver==='function'){const observer=new ResizeObserver(()=>renderGeneralNav());observer.observe($('#wizardBody'));observer.observe($('#panelGeneral'));}
 $('#gameSubtabs').addEventListener('click',async event=>{const target=event.target.closest('[data-sub-game],[data-sub-add]');if(!target)return;event.preventDefault();if(settingsDirty()){wizardError('请先保存或取消当前修改，再切换游戏。');return;}if(target.hasAttribute('data-sub-add')){closeSheet();openSheet('new');return;}const id=target.dataset.subGame;if(id===store.activeId)return;closeSheet();const result=await action('select_preset',[id]);if(result.ok)openSheet('settings','game');});
+// 跑测验收: a game entry for a test client. It records under an existing game's name (so that game's interface
+// rules apply) into its own folder, and every session starts out marked with the playtest target.
+function playtestBases(){return store.presets.filter(p=>!p.playtest_of&&p.game);}
+function renderPlaytest(){
+ const d=store.draft;if(!d)return;const settings=sheetMode==='settings',on=!!d.playtest_of,bases=playtestBases();
+ const names=[...new Set([...bases.map(p=>p.game),...(on?[d.playtest_of]:[])])];
+ $('#playtestOn').checked=on;$('#playtestOf').innerHTML=names.map(name=>`<option value="${escapeHTML(name)}">${escapeHTML(name)}</option>`).join('');$('#playtestOf').value=d.playtest_of;
+ const showField=(key,visible)=>$$(`#panelGame [data-in="${key}"]`).forEach(field=>field.classList.toggle('hidden',!visible));
+ showField('game-playtest',sheetMode==='new'&&bases.length>0);showField('game-playtest-of',on);showField('game-playtest-target',on);
+ showField('game-name',!on);if(!settings){showField('game-vocab',!on);showField('game-manual',!on);}
+}
+function setPlaytest(base){const d=store.draft;d.playtest_of=base;d.game=base;if(!base)d.playtest_target='';d.vault='';fillFields();renderPlaytest();renderSummary();renderControls();}
+$('#playtestOn').onchange=event=>{const bases=playtestBases(),active=bases.find(p=>p.id===store.activeId);setPlaytest(event.target.checked?(active||bases[0])?.game||'':'');};
+$('#playtestOf').onchange=event=>setPlaytest(event.target.value);
 function gameStepError(){const d=store.draft;if(!d.game.trim())return '请填写游戏名称。';if(d.source!=='整个显示器'&&!d.window)return '请选择游戏窗口。';return '';}
-function proposeVault(){const d=store.draft,root=libraryRootDraft??store.saved.library_root;if(d.vault)return;if(root)d.vault=root.replace(/[\\/]+$/,'')+'\\'+d.game.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g,'_');else if(sheetMode==='first')d.vault=store.snapshot?.default_vault?.path||'';$('#vault').value=d.vault;}
+function proposeVault(){const d=store.draft,root=libraryRootDraft??store.saved.library_root;if(d.vault)return;if(root)d.vault=root.replace(/[\\/]+$/,'')+'\\'+d.game.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g,'_')+(d.playtest_of?' 跑测验收':'');else if(sheetMode==='first')d.vault=store.snapshot?.default_vault?.path||'';$('#vault').value=d.vault;}
 const YANYUN='燕云十六声';
 function nextStep(){if(currentStepKey()==='prepare'&&$('#prepareYanyun').checked&&!store.draft.game.trim()){store.draft.game=YANYUN;$('#game').value=YANYUN;}const key=currentStepKey(),error=key==='general'?store.validateGeneral():key==='game'?gameStepError():key==='vault'?store.validateGame():'';if(error){wizardError(error);return;}wizardError();if(step<sheetSteps().length-1){step++;if(currentStepKey()==='vault')proposeVault();layoutSheet();renderVaultChoice();renderControls();}else finishWizard();}
 $('#wizardBack').onclick=()=>{if(step>0){step--;wizardError();layoutSheet();renderControls();}};
@@ -474,12 +520,10 @@ function fillDevice(select,kind,value){
  select.value=current;return true;
 }
 function renderInputRecording(locked=false){
- const d=store.draft,available=d?.source==='游戏窗口';
- $('#recordInputs').checked=!!d?.record_inputs;
- $('#recordInputs').disabled=locked||!available;
- setText('inputRecordingHint',available?'':'录制范围是“游戏窗口”时才能开启操作记录。');
+ $('#recordInputs').checked=!!store.draft?.record_inputs;
+ $('#recordInputs').disabled=locked;
 }
-$('#recordInputs').onchange=()=>{if(store.draft&&store.draft.source==='游戏窗口'){store.updateDraft('record_inputs',$('#recordInputs').checked);renderSummary();}};
+$('#recordInputs').onchange=()=>{if(store.draft){store.updateDraft('record_inputs',$('#recordInputs').checked);renderSummary();}};
 function engineRecovery(){
  if(store.recording||store.busy||store.readiness.checking===true||store.readiness.ready===true)return null;
  const errors=store.readiness.errors||[];
@@ -510,13 +554,48 @@ function renderDeviceOptions(force=false){
  const d=store.draft,kind=d.source==='整个显示器'?'monitor':'window',inventory=deviceInventory();
  const signature=JSON.stringify([store.snapshot?.devices,inventory,kind,d.window,d.monitor,d.mic]);
  if(force||signature!==deviceSignature){const a=fillDevice($('#target'),'window',d.window);const b=fillDevice($('#mic'),'mic',d.mic);const c=fillDevice($('#monitor'),'monitor',d.monitor);if(a&&b&&c)deviceSignature=signature;}
- show('target',kind!=='monitor');show('targetMonitorNote',kind==='monitor');show('monitorField',kind==='monitor');setText('refreshDevices',inventory.state==='running'?'正在读取…':'刷新设备');
+ show('targetMonitorNote',kind==='monitor');show('monitorField',kind==='monitor');setText('refreshDevices',inventory.state==='running'?'正在读取…':'刷新设备');
  const feedback={idle:'尚未读取设备，已保存的选择待确认。',running:'正在读取可用窗口和麦克风，已保存的选择保持不变…',failed:'设备读取失败：'+(inventory.error||'请重试。')+' 已保存的选择尚未确认。',cached:'显示上次读取的设备，请刷新确认当前是否可用。',succeeded:successfulDeviceFeedback(d,inventory)};
  setText('deviceFeedback',feedback[inventory.state]);$('#deviceBar').classList.toggle('quiet',!feedback[inventory.state]);
  const recovery=engineRecovery();
  show('reconnectEngine',!!recovery);show('engineFeedback',!!recovery);
  setText('reconnectEngine',recovery?.[1]||'重新连接录制引擎');setText('engineFeedback',recovery?.[2]||'');
+ renderChoiceCard('window');renderChoiceCard('monitor');
 }
+// 游戏窗口和显示器都在单独的选择窗口里按画面选；这里只放当前选中的那一张。#target / #monitor 仍保存取值。
+const choicePictures={window:[],monitor:[]},choiceFor={},choiceLoading={};
+const windowKind=value=>String(value).split(':').slice(-2).join(':');
+const choiceParts=kind=>kind==='window'?[$('#target'),$('#targetCards'),'游戏窗口']:[$('#monitor'),$('#monitorCards'),'显示器'];
+function choicePicture(kind,value){
+ const list=choicePictures[kind],exact=list.find(p=>p.itemValue===value);if(exact)return exact.picture;
+ const same=kind==='window'?list.filter(p=>windowKind(p.itemValue)===windowKind(value)):[];
+ return same.length===1?same[0].picture:'';
+}
+function renderChoiceCard(kind){
+ const [select,box,name]=choiceParts(kind),value=select.value;
+ select.classList.add('sr-only');box.classList.remove('hidden');
+ if(box.closest('.hidden'))return;
+ const key=deviceInventory().id+'|'+(kind==='window'?windowKind(value):value);
+ if(value&&key!==choiceFor[kind]&&key!==choiceLoading[kind]){
+  choiceLoading[kind]=key;
+  api('capture_pictures',kind).then(data=>{choicePictures[kind]=data?.pictures||[];},()=>{choicePictures[kind]=[];}).finally(()=>{choiceFor[kind]=key;choiceLoading[kind]='';renderChoiceCard(kind);});
+ }
+ const picture=value?choicePicture(kind,value):'',label=value?select.selectedOptions?.[0]?.textContent||'':'';
+ const html=value?`<button class="window-card" type="button" data-pick="${kind}" ${select.disabled?'disabled':''}><span class="shot">${picture?`<img src="${picture}" alt="">`:''}</span><b>${escapeHTML(label)}</b><small>更换</small></button>`
+  :`<button class="btn" type="button" data-pick="${kind}" ${select.disabled?'disabled':''}>选择${name}</button>`;
+ if(box.dataset.html!==html){box.dataset.html=html;box.innerHTML=html;}
+}
+for(const kind of ['window','monitor'])choiceParts(kind)[1].onclick=async event=>{
+ const button=event.target.closest('[data-pick]');if(!button||button.disabled)return;
+ try{await api('open_capture_picker',kind,choiceParts(kind)[0].value);}catch(error){notify(error.message);}
+};
+// The chooser window reports here. Its list is read later than ours, so a title that changed since is matched by class and program.
+window.capturePicked=(kind,value)=>{
+ if(!store.draft||!['window','monitor'].includes(kind))return;
+ const items=deviceItems(kind);let chosen=String(value);
+ if(kind==='window'&&!items.some(item=>String(item.itemValue)===chosen)){const same=items.filter(item=>windowKind(item.itemValue)===windowKind(chosen));if(same.length===1)chosen=String(same[0].itemValue);}
+ store.updateDraft(kind,chosen);choiceFor[kind]='';deviceSignature='';renderDeviceOptions(true);renderSummary();
+};
 $('#target').onchange=()=>{if(store.draft){store.updateDraft('window',$('#target').value);renderDeviceOptions();renderSummary();}};
 function devicesEmpty(){return ['monitor','window','mic'].every(kind=>!deviceItems(kind).some(item=>item.itemEnabled!==false&&String(item.itemValue??'')));}
 function selectionSignature(draft){return JSON.stringify([draft.source,draft.window,draft.monitor,draft.mic]);}

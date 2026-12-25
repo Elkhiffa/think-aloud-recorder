@@ -24,7 +24,7 @@ STATE = 'agent-state.json'
 RESULT = 'experience-events.json'
 ANALYSIS_CONTEXT = 'analysis-context.json'
 FILES = ('录像.mp4', '口述.flac', '录像.whisper.json',
-         'input-events.json', 'input-events.revocation.json')
+         'input-events.json')
 MAX_RESULT = 2 * 1024 * 1024
 CLIP_SECONDS = (2, 20)
 MAX_CLIPS_PER_INSTANCE = 2

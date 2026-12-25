@@ -35,7 +35,7 @@ import vocabulary_agent
 
 PUBLIC_KEYS = ('game', 'vault', 'preset', 'source', 'window', 'monitor', 'mic',
                'language', 'hotwords', 'hotword_files', 'hotword_manual',
-               'transcription_provider', 'record_inputs', 'configured')
+               'transcription_provider', 'record_inputs', 'playtest_of', 'playtest_target', 'configured')
 EDITABLE_KEYS = set(PUBLIC_KEYS) - {'configured'}
 PRESET_KEYS = ('preset', 'source', 'window', 'monitor', 'mic', 'language', 'hotwords',
                'hotword_files', 'hotword_manual', 'record_inputs')
@@ -346,7 +346,7 @@ class DesktopService:
 
     def _public_config(self):
         result = {key: deepcopy(self._cfg.get(key, '')) for key in PUBLIC_KEYS}
-        result['record_inputs'] = self._cfg.get('record_inputs') is True and self._cfg.get('source') == '游戏窗口'
+        result['record_inputs'] = self._cfg.get('record_inputs') is True
         result['vault'] = str(Path(self._cfg['vault']).resolve())
         result['configured'] = bool(self._cfg.get('configured'))
         result['vocabulary_revision'] = vocabulary_agent.revision(self._cfg)
@@ -371,6 +371,10 @@ class DesktopService:
                 self._cfg['presets']['legacy'] = self._preset_snapshot(self._cfg)
                 self._cfg['active_preset_id'] = 'legacy'
         for value in self._cfg['presets'].values():
+            # Games saved before 跑测验收 existed lack these keys; without them, switching back from a
+            # playtest game would keep its values.
+            value.setdefault('playtest_of', '')
+            value.setdefault('playtest_target', '')
             self._normalize_input_choice(value)
             self._normalize_hotword_config(value)
             if value.get('vault') and not Path(value['vault']).is_absolute():
@@ -391,7 +395,7 @@ class DesktopService:
     def _normalize_input_choice(cfg):
         # Capture is opt-in for this exact preset, never inherited from another
         # active preset or from a value saved before this setting existed.
-        cfg['record_inputs'] = cfg.get('record_inputs') is True and cfg.get('source') == '游戏窗口'
+        cfg['record_inputs'] = cfg.get('record_inputs') is True
 
     @staticmethod
     def _normalize_hotword_config(cfg):
@@ -405,9 +409,10 @@ class DesktopService:
 
     @staticmethod
     def _preset_snapshot(cfg):
+        name = cfg.get('game') or '自由探索'
         return {**{key: deepcopy(cfg.get(key, '')) for key in PUBLIC_KEYS},
-                'record_inputs': cfg.get('record_inputs') is True and cfg.get('source') == '游戏窗口',
-                'name': cfg.get('game') or '自由探索'}
+                'record_inputs': cfg.get('record_inputs') is True,
+                'name': name + ' 跑测验收' if cfg.get('playtest_of') else name}
 
     def _persist(self, cfg):
         stored = stored_settings(self.root, deepcopy(cfg))
@@ -484,7 +489,8 @@ class DesktopService:
 
     def _preset_list(self):
         return [dict(id=ident, name=value.get('name', value.get('game', '')), vault=value.get('vault', ''),
-                     window=value.get('window', ''), game_hotword_files=self._game_files(value))
+                     window=value.get('window', ''), game_hotword_files=self._game_files(value),
+                     game=value.get('game', ''), playtest_of=value.get('playtest_of', ''))
                 for ident, value in self._cfg.get('presets', {}).items()]
 
     def _session_paths(self):
@@ -852,6 +858,30 @@ class DesktopService:
                                               checked_at=time.time(), window_selection=None)
                 self._inventory_automatic = False
 
+    def capture_pictures(self, kind):
+        """Pictures of the open windows or the displays, to show which one is chosen; nothing is kept."""
+        try:
+            if kind not in ('window', 'monitor'):
+                raise ValueError('只能选择游戏窗口或显示器。')
+            import device_inventory
+            return ok(dict(pictures=getattr(device_inventory, kind + '_pictures')((240, 150))))
+        except Exception as error:
+            return self._error(error)
+
+    def open_capture_picker(self, kind, current=''):
+        try:
+            if kind not in ('window', 'monitor'):
+                raise ValueError('只能选择游戏窗口或显示器。')
+            opener = getattr(self, '_picker_opener', None)
+            if opener is None:
+                raise RuntimeError('选择窗口尚未就绪。')
+            return ok(opener(kind, current if isinstance(current, str) else ''))
+        except Exception as error:
+            return self._error(error)
+
+    def set_picker_opener(self, opener):
+        self._picker_opener = opener
+
     def refresh_device_inventory(self):
         """Read native identities only; never connect, recover or configure OBS."""
         with self._lock:
@@ -1049,6 +1079,17 @@ class DesktopService:
                 capture = capture_readiness(cfg, self.root)
                 if not capture['ready']:
                     error('INPUT_CAPTURE_UNAVAILABLE', capture['error'], 1)
+                elif cfg.get('source') != '游戏窗口':
+                    # Path 1: recording the whole screen never waits for the game, but a test client that
+                    # was closed or not chosen leaves nothing to tell game input from the rest; say so before the run.
+                    try:
+                        from input_capture_windows import resolve_target
+                        if not cfg.get('window'):
+                            raise LookupError
+                        resolve_target(cfg['window'])
+                    except Exception:
+                        notices.append(dict(code='GAME_WINDOW_MISSING', message='游戏窗口未打开 · 录前先打开游戏'
+                                            if cfg.get('window') else '未选游戏窗口 · 到设置里选一下'))
                 self._mark('input_capture')
             if not self._automatic_probe_allowed():
                 return self._defer_readiness()
@@ -1164,8 +1205,6 @@ class DesktopService:
         updated.update(deepcopy(payload))
         if type(updated.get('record_inputs', False)) is not bool:
             raise ValueError('操作记录选项必须为开启或关闭。')
-        if updated.get('record_inputs') and updated.get('source') != '游戏窗口':
-            raise ValueError('操作记录仅支持指定游戏窗口，请选择窗口录制或关闭操作记录。')
         updated['vault'] = self._validate_vault(updated.get('vault'))
         for key, allowed in [('preset', recorder.PRESETS), ('source', ['游戏窗口', '整个显示器']),
                              ('language', ['zh', 'en', 'ja', '']),
@@ -1177,6 +1216,11 @@ class DesktopService:
             if not isinstance(value, str) or len(value) > 4096 or any(ord(char) < 32 for char in value):
                 raise ValueError('设置文本包含无效内容：' + key)
         updated['game'] = updated.get('game', '').strip()[:120] or '自由探索'
+        # 跑测验收: sessions carry the base game's name, so its interface rules apply; the folder stays separate.
+        updated['playtest_of'] = updated.get('playtest_of', '').strip()[:120]
+        updated['playtest_target'] = updated.get('playtest_target', '').strip()[:120] if updated['playtest_of'] else ''
+        if updated['playtest_of']:
+            updated['game'] = updated['playtest_of']
         if 'hotwords' in payload and not {'hotword_files', 'hotword_manual'}.intersection(payload):
             # Compatibility with a legacy text-only editor explicitly replacing
             # its vocabulary. New structured fields always win over flattened text.
@@ -1307,8 +1351,6 @@ class DesktopService:
                 library_root = payload.pop('library_root', None)
                 if set(payload) - set(GENERAL_KEYS):
                     raise ValueError('通用设置包含不支持的字段。')
-                if payload.get('source') == '整个显示器':
-                    payload['record_inputs'] = False
                 cfg = deepcopy(self._cfg)
                 old_general = self._general_files(cfg)
                 new_general = old_general if general_files is None else general_files
@@ -1322,8 +1364,6 @@ class DesktopService:
                     base = deepcopy(cfg)
                     base.update({key: deepcopy(preset[key]) for key in PUBLIC_KEYS if key in preset})
                     update = deepcopy(payload)
-                    if base.get('source') == '整个显示器' and 'source' not in payload:
-                        update.pop('record_inputs', None)
                     update['hotword_files'] = self._merge_files(new_general, self._game_files(preset, cfg))
                     update['hotword_manual'] = preset.get('hotword_manual', '')
                     merged = self._validated_settings(update, base)
@@ -1377,6 +1417,15 @@ class DesktopService:
                     # vocabulary (bundled UI/UX before any general choice was saved).
                     base['hotword_files'] = self._general_files() or deepcopy(self._default_hotword_files)
                     base['hotword_manual'] = ''
+                if not preset_id:
+                    base.update(playtest_of='', playtest_target='')
+                    source = next((value for value in self._cfg.get('presets', {}).values()
+                                   if payload.get('playtest_of') and not value.get('playtest_of')
+                                   and value.get('game') == payload['playtest_of']), None)
+                    if source and not payload.get('game_hotword_files') and not payload.get('hotword_manual'):
+                        # A new playtest game starts with the base game's own vocabulary.
+                        payload['game_hotword_files'] = self._game_files(source)
+                        payload['hotword_manual'] = source.get('hotword_manual', '')
                 if 'general_hotword_files' in payload:
                     # Only the first-use setup saves the shared list together with its first game.
                     general_files = payload.pop('general_hotword_files')
@@ -1431,6 +1480,31 @@ class DesktopService:
                     except Exception:
                         pass  # An open desk failing to follow must not undo the switch.
                 return ok(dict(active_preset_id=id, config=self._public_config()))
+            except Exception as error:
+                return self._error(error)
+
+    def set_playtest_target(self, target):
+        """What this run is to check, typed on the main screen: one game entry serves many runs."""
+        with self._operation_lock, self._lock:
+            try:
+                # Not _guard: the five-second background checks count as busy, and a line of text
+                # typed between two of them must not be refused.
+                if self._closed.is_set():
+                    raise RuntimeError('应用正在关闭。')
+                if not isinstance(target, str):
+                    raise ValueError('跑测目标必须是文字。')
+                cfg = deepcopy(self._cfg)
+                active = cfg.get('presets', {}).get(cfg.get('active_preset_id'))
+                if not active or not active.get('playtest_of'):
+                    raise ValueError('当前游戏不是跑测验收。')
+                active['playtest_target'] = cfg['playtest_target'] = target.strip()[:120]
+                self._persist(cfg)
+                self._cfg = cfg
+                # Path 1: last run's target is still in the field when recording starts; noticed a
+                # minute in, it is corrected here for the run being recorded as well.
+                if self._active is not None and self._active.meta.get('acceptance'):
+                    self._active.update(acceptance_target=cfg['playtest_target'])
+                return ok(dict(config=self._public_config()))
             except Exception as error:
                 return self._error(error)
 
@@ -1790,14 +1864,15 @@ class DesktopService:
                 pass
         threading.Thread(target=play, daemon=True, name='start-chime').start()
 
-    def _report_recording_state(self, session, detail):
+    def _report_recording_state(self, session, detail, picture=()):
         meta = session.meta
+        found = [*picture]
+        names = {'pad_unopened': '有手柄没接进操作记录', 'unwritten': '操作记录暂时存不进硬盘'}
+        found += [names[code] for code in getattr(session, 'input_notices', ()) if code in names]
         if meta.get('settings', {}).get('record_inputs') and meta.get('input_state') != 'recording':
-            status = '录制中 · 操作记录已中断' if meta.get('input_clock') else '录制中 · 操作记录未启动'
-            self._progress(meta.get('warning') or meta.get('input_error')
-                           or '操作记录不可用，录像仍在继续。', status=status)
-        else:
-            self._progress(detail, status='录制中')
+            found.append('操作记录已中断' if meta.get('input_clock') else '操作记录未启动')
+            detail = meta.get('warning') or meta.get('input_error') or '操作记录不可用，录像仍在继续。'
+        self._progress(detail, status=' · '.join(['录制中', *found]))
 
     def stop_recording(self):
         with self._lock:
@@ -2002,11 +2077,12 @@ class DesktopService:
     def open_review(self, id):
         return self._open_review(id)
 
-    def review_at(self, id, at, focus=None):
-        """Insight evidence and desk rows open a review at their moment; not a main-window bridge method."""
-        return self._open_review(id, at, focus)
+    def review_at(self, id, at, focus=None, locate=False):
+        """Insight evidence and desk rows open a review at their moment; not a main-window bridge method.
+        `locate`: 定位 / 跟随剪贴板, whose reviews reuse one window."""
+        return self._open_review(id, at, focus, locate)
 
-    def _open_review(self, id, at=None, focus=None):
+    def _open_review(self, id, at=None, focus=None, locate=False):
         admitted = False
         try:
             with self._lock:
@@ -2021,6 +2097,8 @@ class DesktopService:
                     raise RuntimeError('回看窗口尚未就绪。')
                 self._review_opening += 1
                 admitted = True
+            if locate:
+                return ok(opener(session, at, focus, locate=True))
             return ok(opener(session) if at is None else opener(session, at) if focus is None else opener(session, at, focus))
         except Exception as error:
             return self._error(error)
@@ -2121,6 +2199,30 @@ class DesktopService:
                     raise RuntimeError('请先结束本场次录制，再标记版本验收。')
             from session_metadata import set_acceptance
             return ok(set_acceptance(session.path, on, target))
+        except Exception as error:
+            return self._error(error)
+
+    def front_windows(self, id):
+        """Path 1: the 场次库 detail lists every window that was in front, to pick the game from after the recording."""
+        try:
+            session = self._session(id)
+            from input_capture import front_candidates
+            meta = recorder.read(session.path / 'session.json')
+            return ok(dict(windows=front_candidates(session.path, meta, float((meta.get('media') or {}).get('duration') or 0))))
+        except Exception as error:
+            return self._error(error)
+
+    def set_game_windows(self, id, windows):
+        try:
+            with self._lock:
+                if self._closed.is_set() or self._exit_pending:
+                    raise RuntimeError('记录器正在关闭。')
+                session = self._session(id)
+                if self._active and self._active.path.resolve() == session.path.resolve():
+                    raise RuntimeError('请先结束本场次录制，再改游戏窗口。')
+            from session_metadata import set_game_windows
+            set_game_windows(session.path, windows)
+            return self.front_windows(id)
         except Exception as error:
             return self._error(error)
 
@@ -2558,11 +2660,18 @@ class DesktopService:
                 state = client.get_record_status()
                 after = time.perf_counter()
                 directory = Path(client.send('GetRecordDirectory').record_directory).resolve() if state.output_active else None
+                picture = []
                 if state.output_active and directory == session.path.resolve():
                     session.ensure_microphone_monitor(client)
+                    try:
+                        picture = session.picture.observe(client)
+                    except Exception:
+                        # Path 2: an engine that cannot answer about its picture still records it.
+                        pass
         except Exception:
+            # Inputs are timed by the system clock and go on; a busy machine
+            # misses one answer far more often than the engine is gone.
             session.close_microphone_monitor()
-            session.finish_inputs(interrupted=True,error='与录制引擎的连接中断，操作采集已停止。')
             self._progress('无法连接 OBS，录像可能仍在继续。正在重连，请勿重复开始。', status='录制连接中断')
             return
         if not state.output_active:
@@ -2590,7 +2699,7 @@ class DesktopService:
             self._progress(session.meta['warning'], status='待整理')
         else:
             self._report_recording_state(session,
-                '录像正在保存，麦克风状态可在录制卡片中查看。')
+                '录像正在保存，麦克风状态可在录制卡片中查看。', picture)
 
     def close_allowed(self, *, for_update=False):
         """Only durable work blocks close. Idle readiness never owns the window."""
@@ -2640,8 +2749,12 @@ class DesktopService:
                 self._active.close_microphone_monitor()
                 self._active.finish_inputs(interrupted=True,error='应用已关闭，操作采集已停止。')
             if self._obs_shutdown_result is None:
+                timer = recorder.StageTimer()
                 with self._operation_lock:
                     self._obs_shutdown_result = recorder.shutdown_owned_obs(self.root)
+                # Path 5: an engine left running after close shows no window; the reason code
+                # in the diagnostic file is the only place it can be read back from.
+                self._record_timing('obs_shutdown', timer, status=self._obs_shutdown_result.get('status'))
             return dict(self._obs_shutdown_result)
 
     def finish_for_close(self):

@@ -23,7 +23,6 @@ class InputCaptureError(RuntimeError):
 FAILURE_MESSAGES = {
     'raw_input': '键鼠输入读取失败，操作采集已停止，录像仍在继续。',
     'controller_poll': '手柄输入读取失败，操作采集已停止，录像仍在继续。',
-    'journal_write': '操作日志写入失败，操作采集已停止，录像仍在继续。',
     'source_thread': '操作采集线程意外退出，录像仍在继续。',
     'writer_thread': '操作保存线程意外退出，录像仍在继续。',
 }
@@ -45,8 +44,7 @@ def failure_event(component, error=None):
 
 DEVICES = {'keyboard', 'mouse', 'xbox', 'dualsense'}
 KINDS = {'button', 'motion', 'axis', 'trigger'}
-GAP_REASONS = {'focus': '目标窗口不在前台，操作采集已暂停',
-               'disconnect': '输入设备已断开', 'capture': '操作采集不可用'}
+GAP_REASONS = {'disconnect': '输入设备已断开'}
 UNCERTAIN_INPUT = '前台归属无法确认，此次输入未记录'
 ELEVATED_FOREGROUND = '前台程序以管理员身份运行，键鼠操作未采集；以管理员身份打开 Think Aloud 可以采集'
 FOREGROUND_MISMATCH = '前台状态校验异常，此区间没有可靠操作记录'
@@ -135,18 +133,31 @@ def capture_readiness(settings, root=None):
     if not result['enabled']:
         return result
     try:
-        if settings.get('source') != '游戏窗口':
-            raise InputCaptureError('操作记录仅支持指定游戏窗口，请先切换录制范围。')
-        if not settings.get('window'):
-            raise InputCaptureError('请先选择需要记录操作的游戏窗口。')
-        from input_capture_windows import resolve_target
         from input_capture_devices import resolve_sdl
-        resolve_target(settings['window'])
+        _target(settings)
         resolve_sdl(root)
     except Exception as exc:
         result.update(ready=False, error=str(exc) if isinstance(exc, InputCaptureError)
                       else '无法准备操作采集，请重新选择游戏窗口。')
     return result
+
+
+def _target(settings):
+    """The window whose turns in front count as 'in the game'.
+
+    Recording one window, that window must be found. Recording the whole screen,
+    every input is kept whichever window is in front, so a window that is not
+    open, or was never chosen, only leaves nothing marked as the game.
+    """
+    from input_capture_windows import TargetWindow, resolve_target
+    if settings.get('source') == '游戏窗口':
+        if not settings.get('window'):
+            raise InputCaptureError('请先选择需要记录操作的游戏窗口。')
+        return resolve_target(settings['window'])
+    try:
+        return resolve_target(settings['window']) if settings.get('window') else TargetWindow(0, 0, 0., '')
+    except InputCaptureError:
+        return TargetWindow(0, 0, 0., '')
 
 
 def prepare_capture(settings, session_path, *, root=None, clock=time.perf_counter):
@@ -155,11 +166,12 @@ def prepare_capture(settings, session_path, *, root=None, clock=time.perf_counte
     check = capture_readiness(settings, root)
     if not check['ready']:
         raise InputCaptureError(check['error'])
-    from input_capture_windows import WindowsInputSource, resolve_target
+    from input_capture_windows import WindowsInputSource
     from input_capture_devices import resolve_sdl
-    target = resolve_target(settings['window'])
-    return InputRecorder(session_path, lambda: WindowsInputSource(target, resolve_sdl(root), clock, capture_all=True),
-                         clock=clock, recording_scope='all', block_check=True)
+    target = _target(settings)
+    chosen = dict(window=settings.get('window') or '', hwnd=target.hwnd, pid=target.pid, window_class=target.window_class)
+    return InputRecorder(session_path, lambda: WindowsInputSource(target, resolve_sdl(root), clock),
+                         clock=clock, block_check=True, chosen_window=chosen)
 
 
 def direction(x, y):
@@ -172,13 +184,18 @@ class InputRecorder:
     """Translate sanitized source events to intervals; no raw key/text log."""
 
     def __init__(self, session_path, source_factory, *, clock=time.perf_counter,
-                 flush_interval=1.0, recording_scope='foreground', block_check=False):
+                 flush_interval=1.0, block_check=False, chosen_window=None):
         self.block_check = block_check
+        # 路径 1：录的是整个屏幕时，选错游戏窗口不能让操作记录作废。
+        # 前台是哪个窗口原样留档，录完可以换一个窗口重新判断。
+        self.chosen_window = chosen_window
+        self._fronts = []
+        self._fronts_written = 0
+        self.fronts_path = Path(session_path) / 'front-windows.json'
         self.path = Path(session_path) / 'input-events.json'
         self.source_factory = source_factory
         self.clock = clock
         self.flush_interval = flush_interval
-        self.recording_scope = recording_scope
         self._focus_invalid_from = None
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
@@ -192,23 +209,21 @@ class InputRecorder:
         self._gap_count = 0
         self._final = None
         self._owns_journal = False
-        self._invalid_from = None
-        self._purger = None
         self._durable_until = None
         self.journal_path = self.path.with_name('input-events.journal')
-        self.revocation_path = self.path.with_name('input-events.revocation.json')
         self._open_gaps = {}
         self._seq = 0
         self._control_times = {}
         self._origin = None
         self._offset = self._last = 0.0
-        self._eligible = False
         self._state = 'prepared'
         self.error = None
         self._failure = None
         self._window_failure = None
         self._last_motion = None
-        self._coverage_gap = None
+        # What is wrong right now without ending capture; the recording screen shows each as a banner.
+        self._notices = set()
+        self._unwritten_since = None
 
     def _time(self, stamp=None):
         supplied = stamp is not None
@@ -236,10 +251,7 @@ class InputRecorder:
             self._offset = max(0.0, float(video_offset))
             self._state = 'recording'
             self._open_gaps['capture:startup'] = {'start': 0., 'type': 'capture', 'reason': '录像启动确认前尚未采集操作'}
-            if self.recording_scope == 'all':
-                self._open_gaps['window'] = {'start': self._time(), 'type': 'window', 'state': 'unknown'}
-            else:
-                self._open_gaps['focus'] = {'start': self._time(), 'type': 'focus', 'reason': GAP_REASONS['focus']}
+            self._open_gaps['window'] = {'start': self._time(), 'type': 'window', 'state': 'unknown'}
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._source = self.source_factory()
@@ -280,40 +292,31 @@ class InputRecorder:
             self._last_motion = None
 
     def feed(self, event):
-        """Only the source calls this; legacy foreground mode retains its gate."""
+        """Only the source calls this. Every input is kept; which window was in front is a label beside it."""
         with self._lock:
             if self._state != 'recording':
                 return
             at = self._time(event.get('timestamp'))
             self._expire_motion(at)
             typ = event.get('type')
-            if typ in ('invalidate', 'focus_error') and self._window_failure is None:
-                self._window_failure = dict(event.get('diagnostic') or {'component': 'foreground_context'},
-                                            unknown_from_seconds=round(at, 6))
-                try:
-                    _atomic_json(self.path.with_name('window-state-diagnostic.json'), self._window_failure)
-                except (OSError, ValueError):
-                    pass
-            if typ in ('invalidate', 'focus_error') and self.recording_scope == 'all':
+            if typ == 'notice':
+                (self._notices.add if event.get('on') else self._notices.discard)(str(event.get('code'))[:40])
+                return
+            if typ == 'front':
+                self._fronts.append(dict(start=round(at, 6), **{key: event.get(key) for key in
+                                                               ('hwnd', 'pid', 'exe', 'window_class', 'title')}))
+                return
+            if typ == 'focus_error':
+                if self._window_failure is None:
+                    self._window_failure = dict(event.get('diagnostic') or {'component': 'foreground_context'},
+                                                unknown_from_seconds=round(at, 6))
+                    try:
+                        _atomic_json(self.path.with_name('window-state-diagnostic.json'), self._window_failure)
+                    except (OSError, ValueError):
+                        pass
                 self._focus_invalid_from = at if self._focus_invalid_from is None else min(at, self._focus_invalid_from)
                 # Foreground uncertainty invalidates only window annotations.
                 # Physical input and its video-clock timestamps remain facts.
-                return
-            if typ == 'invalidate':
-                cutoff = max(0., at)
-                self._invalid_from = cutoff if self._invalid_from is None else min(self._invalid_from, cutoff)
-                self.error = '前台窗口通知迟到，已清除不可信区间并停止操作采集。'
-                # Failure-only synchronous fence: preserve the earliest revoked
-                # boundary even if another invalidation arrives during cleanup.
-                try:
-                    _record_revocation(self.revocation_path, self._invalid_from)
-                except (OSError, ValueError):
-                    self.error = '不可信操作区间撤销写入失败，请勿导出此场次操作日志。'
-                self._eligible = False
-                self._close_all(cutoff)
-                if self._purger is None or not self._purger.is_alive():
-                    self._purger = threading.Thread(target=self._purge_invalid, name='InputPrivacyCleanup', daemon=True)
-                    self._purger.start()
                 return
             if typ == 'error':
                 if self.error:
@@ -324,7 +327,6 @@ class InputRecorder:
                 # fence. Unknown time must become a gap, not a longer hold.
                 covered = min(at, self._durable_until) if self._durable_until is not None else at
                 self._close_all(covered)
-                self._eligible = False
                 self._open_gaps.setdefault('capture', {'start': covered, 'type': 'capture', 'reason': self.error})
                 self._failure = dict(diagnostic, occurred_seconds=round(at, 6),
                                      confirmed_until_seconds=round(covered, 6))
@@ -339,22 +341,6 @@ class InputRecorder:
                 return
             if typ == 'watermark':
                 self._durable_until = at if self._durable_until is None else max(self._durable_until, at)
-                return
-            if typ == 'coverage_gap':
-                end = max(at, float(event.get('end', event.get('timestamp', self.clock()))) - self._origin + self._offset)
-                focus_gap = self._open_gaps.get('focus')
-                if focus_gap and focus_gap['start'] <= at:
-                    # The focus interval already describes this missing range.
-                    focus_gap['discarded_events'] = focus_gap.get('discarded_events', 0) + 1
-                    focus_gap.update(type='capture', reason=FOREGROUND_MISMATCH)
-                    return
-                gap = self._coverage_gap
-                if gap is not None and gap['start'] <= at <= gap['end'] + .064:
-                    gap['end'] = max(gap['end'], end)
-                    gap['discarded_events'] += 1
-                else:
-                    self._coverage_gap = dict(type='capture', start=at, end=end, reason=UNCERTAIN_INPUT, discarded_events=1)
-                    self._gaps.append(self._coverage_gap)
                 return
             if typ == 'ready':
                 self._end_gap('capture:startup', at)
@@ -371,23 +357,10 @@ class InputRecorder:
                         self._end_gap('blocked:' + device, at)
                 return
             if typ == 'focus':
-                self._coverage_gap = None
-                active = event.get('foreground') is True
-                if self.recording_scope == 'all':
-                    state = 'foreground' if active else 'background'
-                    if self._open_gaps.get('window', {}).get('state') != state:
-                        self._end_gap('window', at)
-                        self._open_gaps['window'] = dict(start=at, type='window', state=state)
-                    self._eligible = active
-                    return
-                if active != self._eligible:
-                    self._eligible = active
-                    if active:
-                        self._end_gap('focus', at)
-                    else:
-                        self._close_all(at)
-                        self._last_motion = None
-                        self._open_gaps.setdefault('focus', {'start': at, 'type': 'focus', 'reason': GAP_REASONS['focus']})
+                state = 'foreground' if event.get('foreground') is True else 'background'
+                if self._open_gaps.get('window', {}).get('state') != state:
+                    self._end_gap('window', at)
+                    self._open_gaps['window'] = dict(start=at, type='window', state=state)
                 return
             if typ == 'tick':
                 return
@@ -401,10 +374,6 @@ class InputRecorder:
             if typ == 'connect':
                 self._end_gap('disconnect:' + str(event.get('device')), at)
                 return
-            # A stale callback may arrive just after focus loss; deny by default.
-            if self.recording_scope != 'all' and (not self._eligible or event.get('foreground') is not True):
-                return
-            self._coverage_gap = None
             device, code = event.get('device'), event.get('code')
             kind = event.get('kind', 'button')
             if device not in DEVICES or kind not in KINDS or not isinstance(code, str):
@@ -461,10 +430,9 @@ class InputRecorder:
                  'clock': {'basis': 'monotonic', 'offset_seconds': self._offset}}
         if self.block_check:
             value[BLOCK_CHECK] = True
-        if self.recording_scope == 'all':
-            value['recording_scope'] = 'all'
-            if self._focus_invalid_from is not None:
-                value['window_state_invalid_from'] = self._focus_invalid_from
+        value['recording_scope'] = 'all'
+        if self._focus_invalid_from is not None:
+            value['window_state_invalid_from'] = self._focus_invalid_from
         if self.error:
             value['error'] = self.error
         if self._failure:
@@ -483,7 +451,7 @@ class InputRecorder:
                 elif self._writer is not None and not self._writer.is_alive():
                     self.feed(failure_event('writer_thread'))
             return dict(state='failed' if self.error else self._state, error=self.error,
-                        confirmed_until_seconds=self._durable_until)
+                        confirmed_until_seconds=self._durable_until, notices=sorted(self._notices))
 
     def snapshot(self):
         # A diagnostic snapshot can materialize history, but disk reads/sorting
@@ -506,10 +474,7 @@ class InputRecorder:
             value['intervals'] = sorted(intervals + pending_intervals + active, key=lambda i: (i['start'], i['id']))
             history = gaps + pending_gaps + open_gaps
             value['gaps'] = compact_gaps(g for g in history if g.get('type') != 'window')
-            if self.recording_scope == 'all':
-                value['window_states'] = _window_states(history, at, self._focus_invalid_from)
-            if self._invalid_from is not None:
-                value = _invalidate_value(value, self._invalid_from)
+            value['window_states'] = _window_states(history, at, self._focus_invalid_from)
             return value
 
     def _flush(self):
@@ -521,68 +486,65 @@ class InputRecorder:
                 self._expire_motion(at)
                 intervals, self._intervals = self._intervals, []
                 gaps, self._gaps = self._gaps, []
-                self._coverage_gap = None
                 value = self._metadata(at)
                 active = [dict(i, end=round(max(i['start'], at), 6)) for i in self._active.values()]
                 open_gaps = [dict(g, end=round(at, 6)) for g in self._open_gaps.values()]
+                fronts = list(self._fronts) if len(self._fronts) != self._fronts_written else None
+            if fronts is not None:
+                try:
+                    _atomic_json(self.fronts_path, dict(version=1, timebase='video_seconds',
+                                                        chosen=self.chosen_window, windows=fronts))
+                    self._fronts_written = len(fronts)
+                except (OSError, ValueError):
+                    pass  # retried at the next flush; input records do not depend on it
             records = [('interval', i) for i in intervals] + [('window' if g.get('type') == 'window' else 'gap', g) for g in gaps]
-            try:
-                if self._invalid_from is not None:
-                    # Persist authority before changing either data file. If
-                    # checkpoint replacement fails, its stale active holds must
-                    # never be resurrected by recovery.
-                    with self._lock:
-                        _record_revocation(self.revocation_path, self._invalid_from)
-                    previous_i, previous_g, valid = _read_journal(self.journal_path, self._journal_records)
-                    if not valid:
-                        raise ValueError('无法确认操作日志边界')
-                    cleaned = _invalidate_value(dict(value, intervals=previous_i + intervals,
-                                                     gaps=previous_g + gaps), self._invalid_from)
-                    _replace_journal(self.journal_path, cleaned)
-                    self._interval_count = len(cleaned['intervals'])
-                    self._gap_count = len(cleaned['gaps'])
-                    self._journal_records = self._interval_count + self._gap_count
-                    records, intervals, gaps, active, open_gaps = [], [], [], [], []
-
-                if records:
+            if records:
+                size = self.journal_path.stat().st_size
+                try:
                     with self.journal_path.open('a', encoding='utf-8', newline='\n') as handle:
                         for kind, item in records:
                             handle.write(json.dumps({'type': kind, 'value': item}, ensure_ascii=False,
                                                    separators=(',', ':'), allow_nan=False) + '\n')
                         handle.flush()
                         os.fsync(handle.fileno())
-                self._journal_records += len(records)
-                self._interval_count += len(intervals)
-                self._gap_count += len(gaps)
-                value.update(state='recording', journal='input-events.journal', journal_records=self._journal_records,
-                             interval_count=self._interval_count, gap_count=self._gap_count,
-                             active=active, open_gaps=open_gaps, intervals=[], gaps=[])
-                _atomic_json(self.path, value)
-            except Exception:
-                # The last atomic checkpoint remains the recovery authority.
-                # Uncheckpointed journal tail must not be mistaken for durable coverage.
-                raise
-
-    def _purge_invalid(self):
-        try:
-            self._flush()
-        except Exception:
-            self.error = '不可信操作区间清理失败，请勿导出此场次操作日志。'
-        finally:
-            if self._source:
-                self._source.stop()
+                except Exception:
+                    # Path 2: the rows stay in memory for the next write; a half-written
+                    # line must not sit between the rows already counted and the next ones.
+                    try:
+                        os.truncate(self.journal_path, size)
+                    except OSError:
+                        pass
+                    with self._lock:
+                        self._intervals[:0] = intervals
+                        self._gaps[:0] = gaps
+                    raise
+            self._journal_records += len(records)
+            self._interval_count += len(intervals)
+            self._gap_count += len(gaps)
+            value.update(state='recording', journal='input-events.journal', journal_records=self._journal_records,
+                         interval_count=self._interval_count, gap_count=self._gap_count,
+                         active=active, open_gaps=open_gaps, intervals=[], gaps=[])
+            _atomic_json(self.path, value)
 
     def _write_loop(self):
         while not self._writer_stop.wait(self.flush_interval):
             try:
                 self._flush()
-            except Exception as exc:
-                self.feed(failure_event('journal_write', exc))
-                if self._source:
-                    self._source.stop()
-                return
+                self._unwritten_since = None
+                with self._lock:
+                    self._notices.discard('unwritten')
+            except Exception:
+                # Path 2: another program holding the file (a reader, a virus scan) outlasts the
+                # short retries now and then. Nothing is lost in memory; the next round writes it.
+                # Still refused ten seconds on, it is no passing hold: the disk is gone or full.
+                now = self.clock()
+                if self._unwritten_since is None:
+                    self._unwritten_since = now
+                elif now - self._unwritten_since >= 10:
+                    with self._lock:
+                        self._notices.add('unwritten')
 
-    def stop(self, duration=None, interrupted=False, error=None, trim_to=None):
+    def stop(self, duration=None, interrupted=False, error=None):
         with self._lock:
             if not self._owns_journal:
                 return {'version': 1, 'state': 'failed' if error else 'interrupted', 'duration': 0.,
@@ -595,8 +557,6 @@ class InputRecorder:
             except Exception:
                 error = error or '操作采集未能正常结束。'
         self._writer_stop.set()
-        if self._purger and self._purger is not threading.current_thread():
-            self._purger.join(timeout=6)
         if self._writer and self._writer is not threading.current_thread():
             self._writer.join(timeout=3)
         with self._lock:
@@ -613,38 +573,25 @@ class InputRecorder:
                 self._end_gap(gap, at)
             self.error = error or self.error
             self._state = 'failed' if self.error else ('interrupted' if interrupted else 'complete')
-        try:
-            if trim_to is not None:
-                _record_revocation(self.revocation_path, max(0., float(trim_to)))
-            self._flush()
-            value = self.snapshot()
-            if trim_to is not None:
-                value = _trim(value, max(0., float(trim_to)))
-            # A trimmed/invalidated final view and its journal must agree;
-            # export/recovery must not expose discarded tail records.
-            if trim_to is not None or self._invalid_from is not None:
-                _replace_journal(self.journal_path, value)
-            _atomic_json(self.path, value)
-            with self._lock:
-                self._last = value['duration']
-                self._final = value
-            return value
-        except (OSError, ValueError):
-            self.error = '操作记录文件写入失败。'
-            self._state = 'failed'
-            # Keep last durable checkpoint recoverable; no broad rewrite on failure.
-            return {'version': 1, 'state': 'failed', 'duration': self._last,
-                    'timebase': 'video_seconds', 'intervals': [], 'gaps': [], 'error': self.error}
-
-
-def _invalidate_value(value, cutoff):
-    end = value['duration']
-    clean = _trim(value, cutoff)
-    clean['duration'] = end
-    if end > cutoff:
-        clean['gaps'].append({'type': 'capture', 'start': cutoff, 'end': end,
-                              'reason': '前台边界无法确认，不可信操作数据已清除'})
-    return clean
+        # Path 2: the file can be held by another program for longer than one write's short
+        # retries; the whole record is still in memory, so ask again before giving up.
+        for wait in (0, 1, 2, 2):
+            time.sleep(wait)
+            try:
+                self._flush()
+                value = self.snapshot()
+                _atomic_json(self.path, value)
+                with self._lock:
+                    self._last = value['duration']
+                    self._final = value
+                return value
+            except (OSError, ValueError):
+                continue
+        self.error = '操作记录文件写入失败。'
+        self._state = 'failed'
+        # Keep last durable checkpoint recoverable; no broad rewrite on failure.
+        return {'version': 1, 'state': 'failed', 'duration': self._last,
+                'timebase': 'video_seconds', 'intervals': [], 'gaps': [], 'error': self.error}
 
 
 def _replace_journal(path, value):
@@ -691,26 +638,6 @@ def _atomic_json(path, value):
     _replace_checkpoint(temp, path)
 
 
-def _read_revocation(path):
-    """An unreadable existing revocation fails closed, rather than disappearing."""
-    try:
-        value = json.loads(path.read_text(encoding='utf-8'))
-        cutoff = value.get('invalid_from')
-        if value.get('version') != 1 or type(cutoff) not in (int, float) or not math.isfinite(cutoff) or cutoff < 0:
-            return 0.
-        return float(cutoff)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, AttributeError):
-        return 0.
-
-
-def _record_revocation(path, cutoff):
-    previous = _read_revocation(path)
-    earliest = cutoff if previous is None else min(previous, cutoff)
-    _atomic_json(path, {'version': 1, 'invalid_from': earliest})
-
-
 def _read_journal(path, count):
     intervals, gaps = [], []
     complete = 0
@@ -749,19 +676,14 @@ def _trim(value, cutoff):
     return value
 
 
-def recover_capture(session_path, duration=None, *, error=None, trim_to=None):
+def recover_capture(session_path, duration=None, *, error=None):
     """Reconstruct only the committed journal prefix; never resume listeners."""
     path = Path(session_path) / 'input-events.json'
-    # This independent authority survives a crash between journal replacement
-    # and checkpoint replacement, including checkpoint-only active intervals.
-    revoked = _read_revocation(path.with_name('input-events.revocation.json'))
-    if trim_to is not None:
-        _record_revocation(path.with_name('input-events.revocation.json'), max(0., float(trim_to)))
-        revoked = _read_revocation(path.with_name('input-events.revocation.json'))
     try:
         checkpoint = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         checkpoint = {'version': 1, 'duration': 0., 'intervals': [], 'gaps': [], 'timebase': 'video_seconds'}
+    # A record that is there but cannot be read just now is left as it is, never rewritten as empty.
     durable = max(0., float(checkpoint.get('duration', 0)))
     if checkpoint.get('journal') == 'input-events.journal':
         intervals, gaps, valid = _read_journal(path.with_name('input-events.journal'), int(checkpoint.get('journal_records', 0)))
@@ -777,10 +699,7 @@ def recover_capture(session_path, duration=None, *, error=None, trim_to=None):
             value['window_states'] = _window_states(gaps, durable, value.get('window_state_invalid_from'))
     else:
         value = dict(checkpoint)
-    if revoked is not None:
-        value = _invalidate_value(value, revoked)
-        error = error or '不可信操作区间已按持久撤销边界排除。'
-    value = _trim(value, durable if trim_to is None else min(durable, max(0., float(trim_to))))
+    value = _trim(value, durable)
     end = max(value['duration'], float(duration or 0))
     if end > value['duration']:
         value['gaps'].append({'type': 'capture', 'start': value['duration'], 'end': end,
@@ -790,10 +709,81 @@ def recover_capture(session_path, duration=None, *, error=None, trim_to=None):
         value['error'] = error
     value['intervals'].sort(key=lambda i: (i['start'], i['id']))
     value['gaps'].sort(key=lambda i: i['start'])
-    if checkpoint.get('journal') == 'input-events.journal' or trim_to is not None or revoked is not None:
+    if checkpoint.get('journal') == 'input-events.journal':
         _replace_journal(path.with_name('input-events.journal'), value)
     _atomic_json(path, value)
     return value
+
+
+def _front_rows(folder):
+    try:
+        data = json.loads((Path(folder) / 'front-windows.json').read_text(encoding='utf-8'))
+        rows = [row for row in data.get('windows', []) if isinstance(row, dict)
+                and isinstance(row.get('start'), (int, float)) and math.isfinite(row['start']) and row['start'] >= 0]
+    except (OSError, ValueError, AttributeError):
+        return None, []
+    return data.get('chosen') if isinstance(data.get('chosen'), dict) else {}, sorted(rows, key=lambda row: row['start'])
+
+
+def _front_key(row):
+    return str(row.get('exe') or '').casefold(), str(row.get('window_class') or '')
+
+
+def game_windows(folder, meta):
+    """Which windows count as the game: picked after the recording, else the one chosen before it.
+
+    A window is named by its program and window class, so a client that crashed
+    and was opened again is still the game, and its console window is not.
+    """
+    picked = meta.get('game_windows')
+    if isinstance(picked, list):
+        return {(str(item[0]).casefold(), str(item[1])) for item in picked
+                if isinstance(item, (list, tuple)) and len(item) == 2}
+    chosen, _ = _front_rows(folder)
+    try:
+        from input_capture_windows import parse_obs_window
+        _, window_class, exe = parse_obs_window((chosen or {}).get('window') or '')
+    except InputCaptureError:
+        return set()
+    return {(exe.casefold(), window_class)}
+
+
+def front_candidates(folder, meta, end):
+    """Every window that was in front during the recording, longest first, to pick the game from."""
+    _, rows = _front_rows(folder)
+    game, found = game_windows(folder, meta), {}
+    for row, following in zip(rows, rows[1:] + [None]):
+        if not row.get('exe'):
+            continue
+        item = found.setdefault(_front_key(row), dict(exe=row['exe'], window_class=row.get('window_class') or '', title='', seconds=0.))
+        item['title'] = str(row.get('title') or '')[:120] or item['title']
+        item['seconds'] += max(0., (following['start'] if following else max(end, row['start'])) - row['start'])
+    return [dict(item, seconds=round(item['seconds'], 3), game=key in game)
+            for key, item in sorted(found.items(), key=lambda pair: -pair[1]['seconds'])]
+
+
+def judged_window_states(folder, meta, end, invalid_from=None):
+    """'Game in front' from the kept record of which window was in front; None when a session has no such record.
+
+    From `invalid_from` on the front record stopped being kept, so the rest is unknown, not the last window.
+    """
+    known = end if invalid_from is None else max(0., min(end, float(invalid_from)))
+    _, rows = _front_rows(folder)
+    if not rows:
+        return None
+    game, states = game_windows(folder, meta), []
+    if rows[0]['start'] > 0:
+        states.append(dict(start=0., end=min(known, rows[0]['start']), state='unknown'))
+    for row, following in zip(rows, rows[1:] + [None]):
+        start, stop = min(known, row['start']), min(known, following['start']) if following else known
+        state = 'foreground' if _front_key(row) in game else 'background'
+        if states and states[-1]['state'] == state:
+            states[-1]['end'] = max(states[-1]['end'], stop)
+        elif stop > start:
+            states.append(dict(start=round(start, 6), end=round(stop, 6), state=state))
+    if known < end:
+        states.append(dict(start=round(known, 6), end=end, state='unknown'))
+    return states
 
 
 def _window_states(history, end, invalid_from=None):

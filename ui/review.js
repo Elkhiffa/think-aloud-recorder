@@ -575,6 +575,8 @@
   lines.addEventListener('keydown',event=>{if(['PageDown','PageUp','Home','End','ArrowDown','ArrowUp'].includes(event.key))setFollow(false);});
   function filter(){const query=$('search').value.trim().toLocaleLowerCase();let count=0;nodes.forEach((node,i)=>{node.hidden=!segments[i].text.toLocaleLowerCase().includes(query);if(!node.hidden)count++;});$('lineCount').textContent=count+' 条';$('empty').hidden=count>0;$('empty').textContent=segments.length?'没有匹配的原话。':'没有识别出语音，可以继续查看录像。';}
   $('search').oninput=filter;buildTranscript();video.addEventListener('timeupdate',sync);
+  // 定位 reuses this window for the next row of the sheet: the app calls this instead of opening another review.
+  root.reviewSeek=time=>{initialPositionUsed=true;setFollow(true);if(video.readyState)seek(time);else pendingSeek=time;};
   video.addEventListener('loadedmetadata',()=>{
     ready=true;mediaError=null;status('');scheduleSplit();
     if(pendingSeek!==null){initialPositionUsed=true;seek(pendingSeek);pendingSeek=null;}

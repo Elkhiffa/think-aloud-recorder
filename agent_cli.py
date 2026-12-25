@@ -51,6 +51,28 @@ def scan(database, publish=False, include_test=False):
     return dict(version=protocol.VERSION, sessions=sessions, skipped=skipped)
 
 
+RECORDING_STATES = ('待开始', '启动中', '录制中', '保存中')
+
+
+def transcription_status(folder):
+    """Read-only: whether a session's transcript is ready, so an agent handed a session right after recording can
+    wait for it. Waiting states are recording and pending; failed, not_started and no_narration will not finish
+    on their own."""
+    from review_runtime import transcription_status as derive
+    meta = protocol._load(folder, 'session.json', 1024 * 1024)
+    if meta.get('state') in RECORDING_STATES:
+        state, error = 'recording', ''
+    else:
+        state, error = derive(folder, meta)
+    try:
+        protocol._ready(folder)
+        published = True
+    except (OSError, ValueError, TypeError):
+        published = False
+    return dict(session_id=meta.get('id'), state=state, error=error, published=published,
+                preprocessing=protocol.preprocessing_status(folder).get('state'))
+
+
 def frame(folder, at, output, width=1280):
     # Parallel agents stalled on 1920px PNGs (1-2 MB each); a 1280px JPEG (~150 KB) is the default, 1920 only on request.
     if not isinstance(width, int) or not 320 <= width <= 1920:
@@ -313,6 +335,11 @@ def main(argv=None):
     clip.add_argument('--sheet', help='同时存一张逐帧拼图（.jpg），用来核对视频拍到了什么')
     clips_build = commands.add_parser('clips-build', help='按已提交结果补齐场次的证据视频（文件丢失或上次生成失败时用）')
     clips_build.add_argument('session')
+    game_windows = commands.add_parser('game-windows', help='整屏录制的场次：列出到过前台的窗口和各自时长；--set 改哪些算游戏（操作记录里“游戏在前台”随之重判，原始记录不动）')
+    game_windows.add_argument('session')
+    game_windows.add_argument('--set', nargs=2, action='append', metavar=('EXE', 'WINDOW_CLASS'), help='算作游戏的窗口，照列表里的 exe 和 window_class 填；可重复，给出的就是全部')
+    transcription = commands.add_parser('transcription-status', help='只读：这一场转写到哪了（recording / pending 继续等；ready 可整理；failed / not_started / no_narration 不会自己完成）')
+    transcription.add_argument('session')
     for name in ('publish', 'status', 'evidence', 'quote-words', 'claim', 'reprocess', 'renew', 'fail', 'validate', 'submit', 'frame'):
         command = commands.add_parser(name)
         command.add_argument('session')
@@ -513,6 +540,20 @@ def main(argv=None):
             value = protocol.publish_ready(args.session)
         elif name == 'status':
             value = protocol.agent_status(args.session)
+        elif name == 'transcription-status':
+            value = transcription_status(args.session)
+        elif name == 'game-windows':
+            from input_capture import front_candidates
+            from session_metadata import set_game_windows
+            folder = Path(args.session)
+            read_meta = lambda: json.loads((folder / 'session.json').read_text(encoding='utf-8'))
+            if args.set:
+                if read_meta().get('state') == '录制中':
+                    raise ValueError('这一场还在录制，结束后再改游戏窗口。')
+                set_game_windows(folder, [list(item) for item in args.set])
+            meta = read_meta()
+            value = dict(session_id=meta.get('id'), chosen=isinstance(meta.get('game_windows'), list),
+                         windows=front_candidates(folder, meta, float((meta.get('media') or {}).get('duration') or 0)))
         elif name == 'evidence':
             value = protocol.evidence(args.session, args.start, args.end)
         elif name == 'quote-words':
