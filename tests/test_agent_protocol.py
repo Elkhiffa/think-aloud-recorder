@@ -114,6 +114,52 @@ class AgentProtocolTests(unittest.TestCase):
         recorder.write(self.folder / agent.READY, dict(self.manifest, revision=legacy))
         return legacy
 
+    def pre_012_result(self, with_settings=False):
+        # Reproduce the exact pre-0.12 source list, independent of the reader.
+        with patch.object(agent, 'FILES', (*agent.FILES, 'input-events.revocation.json')):
+            self.manifest = agent.publish_ready(self.folder)
+            if with_settings:
+                self.legacy_result()
+            else:
+                recorder.write(self.folder / agent.RESULT, self.candidate())
+
+    def test_upgrade_reads_pre_012_without_republishing(self):
+        """触发路径：4 → 升级后打开场次库 → 旧版把不存在的撤销文件计入版本 → 已整理场次被标为需重新整理。"""
+        self.pre_012_result()
+        before = {p: p.read_bytes() for p in self.folder.iterdir() if p.is_file()}
+        store = agent.StatusStore(self.root/'list.json', 'test')
+        agent.warm_status(self.folder, store)
+        self.assertEqual(agent.list_status(self.folder, self.meta, store)[0]['state'], 'complete')
+        self.assertEqual(session_review_payload(self.folder)['preprocessing']['state'], 'complete')
+        self.assertEqual(agent.evidence(self.folder)['revision'], agent._identity(self.folder)[2])
+        self.assertEqual(agent.claim(self.folder, 'reader')['reason'], 'complete')
+        self.assertEqual({p: p.read_bytes() for p in self.folder.iterdir() if p.is_file()}, before)
+        current = agent.publish_ready(self.folder)
+        self.assertNotIn('input-events.revocation.json', current['sources'])
+        self.assertEqual(agent.preprocessing_status(self.folder)['state'], 'complete')
+        (self.folder/'录像.mp4').write_bytes(b'Synthetic replacement recording')
+        self.assertEqual(agent.preprocessing_status(self.folder)['state'], 'stale')
+
+    def test_pre_012_offset_change_keeps_original_evidence(self):
+        """触发路径：4 → 回看旧场次 → 调整操作偏移 → 旧公式含同步设置 → 原始证据失效。"""
+        self.pre_012_result(with_settings=True)
+        self.assertTrue(ReviewAPI(self.folder, {}).set_input_offset(1.2)['ok'])
+        state = agent.preprocessing_status(self.folder, include_result=True)
+        self.assertEqual(state['state'], 'complete')
+        self.assertEqual(state['result']['events'][0]['evidence'][1]['start'], 3)
+
+    def test_pre_012_revocation_invalidates_cached_status(self):
+        """触发路径：4 → 查看旧整理 → 恢复的撤销文件出现 → 缓存仍把不可信操作当作有效证据。"""
+        self.pre_012_result()
+        store = agent.StatusStore(self.root/'list.json', 'test')
+        agent.warm_status(self.folder, store)
+        self.assertEqual(agent.preprocessing_status(self.folder)['state'], 'complete')
+        recorder.write(self.folder/'input-events.revocation.json', dict(version=1, cutoff=1))
+        self.assertEqual(agent.list_status(self.folder, self.meta, store)[0]['state'], 'stale')
+        self.assertEqual(agent.preprocessing_status(self.folder)['state'], 'stale')
+        with self.assertRaises(ValueError):
+            agent.evidence(self.folder)
+
     def test_legacy_result_remains_complete_before_settings_change(self):
         """触发路径：用户升级到新版本 → 打开升级前已整理的场次（真实资料库现有 21 场，全部是旧公式）→ 若只认新公式，全部变成“需重新预处理”。"""
         self.legacy_result()

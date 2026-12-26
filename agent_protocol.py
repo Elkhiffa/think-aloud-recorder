@@ -23,6 +23,7 @@ READY = 'agent-ready.json'
 STATE = 'agent-state.json'
 RESULT = 'experience-events.json'
 ANALYSIS_CONTEXT = 'analysis-context.json'
+OLD_REVOCATION = 'input-events.revocation.json'
 FILES = ('录像.mp4', '口述.flac', '录像.whisper.json',
          'input-events.json')
 MAX_RESULT = 2 * 1024 * 1024
@@ -115,6 +116,11 @@ def _stats(folder, names):
     return values
 
 
+def _material_revision(material):
+    return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False,
+                                     allow_nan=False).encode('utf-8')).hexdigest()
+
+
 def _identity(folder, meta=None):
     meta = meta if meta is not None else _load(folder, 'session.json', 1024 * 1024)
     ident = meta.get('id')
@@ -130,8 +136,7 @@ def _identity(folder, meta=None):
         sources.update(corrections)
     material = dict(version=VERSION, id=ident, game=meta.get('game', ''), duration=duration,
                     sources=sources)
-    revision = hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False,
-                                        allow_nan=False).encode('utf-8')).hexdigest()
+    revision = _material_revision(material)
     complete = (meta.get('state') == '可回看' and meta.get('transcription_state') in (None, 'ready')
                 and all(sources[name] and sources[name]['bytes'] > 0
                         for name in ('录像.mp4', '录像.whisper.json')))
@@ -150,8 +155,7 @@ def _legacy_revision(folder, meta=None, material=None, analysis_context=None):
     if material is None:
         meta, material, _, _ = _identity(folder, meta)
     context = analysis_context if analysis_context is not None else _current_analysis_context(meta)
-    return hashlib.sha256(json.dumps(dict(material, **context), sort_keys=True, ensure_ascii=False,
-                                    allow_nan=False).encode('utf-8')).hexdigest()
+    return _material_revision(dict(material, **context))
 
 
 def _analysis_context(folder, value):
@@ -179,19 +183,37 @@ def _analysis_context(folder, value):
     return dict(alignment=alignment, recorder_speaker=role)
 
 
+def _read_materials(folder, material):
+    yield material
+    # Path 4: before 0.12 even an absent revocation marker contributed a null
+    # source. A real marker excluded untrusted input, so never invent its absence.
+    if _file_stat(Path(folder) / OLD_REVOCATION) is None:
+        yield dict(material, sources={**material['sources'], OLD_REVOCATION: None})
+
+
 def _revision_matches(folder, candidate, meta, material, revision, analysis_context=None):
-    return candidate in (revision, _legacy_revision(folder, meta, material),
-                         _legacy_revision(folder, meta, material, analysis_context))
+    if candidate == revision:
+        return True
+    for source in _read_materials(folder, material):
+        if source is not material and candidate == _material_revision(source):
+            return True
+        if candidate == _legacy_revision(folder, meta, source):
+            return True
+        if analysis_context is not None and candidate == _legacy_revision(folder, meta, source, analysis_context):
+            return True
+    return False
 
 
 def preserve_analysis_context(folder, meta):
     """Called under the metadata lock, before a UI setting changes an old result."""
     raw = _optional_object(folder, RESULT, MAX_RESULT)
     # Path 1+4: only a matching old revision proves which settings produced this result.
-    if (raw and 'analysis_context' not in raw and raw.get('revision') == _legacy_revision(folder, meta)
-            and _analysis_context(folder, raw) is None):
-        _write(folder, ANALYSIS_CONTEXT, dict(result_sha256=_file_hash(_path(folder, RESULT)),
-                                             **_current_analysis_context(meta)))
+    if raw and 'analysis_context' not in raw and _analysis_context(folder, raw) is None:
+        material = _identity(folder, meta)[1]
+        if any(raw.get('revision') == _legacy_revision(folder, meta, source)
+               for source in _read_materials(folder, material)):
+            _write(folder, ANALYSIS_CONTEXT, dict(result_sha256=_file_hash(_path(folder, RESULT)),
+                                                 **_current_analysis_context(meta)))
 
 
 def _transcript_rows(folder):
@@ -1304,7 +1326,7 @@ def preprocessing_status(folder, meta=None, include_result=False, annotate=True)
     annotate adds what review and the desk draw beside the result (activity names, bugs); library queries skip it."""
     try:
         meta, material, revision, complete = _identity(folder, meta)
-        stats = _stats(folder, (READY, STATE, RESULT, 'experience-event-edits.json', ANALYSIS_CONTEXT))
+        stats = _stats(folder, (READY, STATE, RESULT, 'experience-event-edits.json', ANALYSIS_CONTEXT, OLD_REVOCATION))
         key = str(Path(folder).resolve())
         # Path 2: editing issues.json or the catalog through the CLI changes which tags and screens are valid.
         signature = json.dumps([revision, complete, _current_analysis_context(meta), stats,
@@ -1396,7 +1418,7 @@ def current_activities(folder, meta, result_sha256=None):
 def _list_signature(folder, meta):
     """Stats only: any change to session.json, a source, a sidecar or the vault references misses."""
     folder = Path(folder)
-    names = ('session.json', *FILES, 'input-events.corrections.json', READY, STATE, RESULT,
+    names = ('session.json', *FILES, OLD_REVOCATION, 'input-events.corrections.json', READY, STATE, RESULT,
              'experience-event-edits.json', ANALYSIS_CONTEXT)
     return json.dumps([STATUS_CACHE_VERSION, {name: _file_stat(folder / name) for name in names},
                        _library_stats(folder, meta)], sort_keys=True)
