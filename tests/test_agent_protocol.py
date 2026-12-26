@@ -347,6 +347,60 @@ class AgentProtocolTests(unittest.TestCase):
         self.assertEqual(json.loads(output.stdout)['data']['state'],'failed')
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()),before,'read-only')
 
+    def test_frames_follow_request_order_and_single_frame_bytes(self):
+        """触发路径：2 → Agent 在同一片段多次取图 → 时间点乱序、重复且落在两帧之间 → 操作和截图对应错误。"""
+        # Synthetic moving image with uneven timestamps. Compare to the original frame command.
+        subprocess.run([recorder.FFMPEG, '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i',
+                        'testsrc2=size=320x180:rate=30:duration=2', '-vf',
+                        r'select=not(mod(n\,2))+not(mod(n\,7))', '-fps_mode', 'vfr', '-c:v', 'mpeg4',
+                        '-y', str(self.folder/'录像.mp4')], check=True, creationflags=recorder.HIDDEN)
+        agent.publish_ready(self.folder)
+        times = [1.03, 0.021, 0.09, 0.021, 0.232]
+        with patch('agent_cli.subprocess.run', wraps=subprocess.run) as run:
+            batch = agent_cli.frames(self.folder, times, self.root/'截图')
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual([item['at'] for item in batch], times)
+        for i, item in enumerate(batch):
+            single = agent_cli.frame(self.folder, times[i], self.root/f'{i}.jpg')
+            self.assertEqual(Path(item.pop('path')).read_bytes(), Path(single.pop('path')).read_bytes())
+            self.assertEqual(item, single)
+
+    def test_frames_publish_only_a_complete_current_set(self):
+        """触发路径：2 → Agent 批量取图 → 途中录像替换或部分图片缺失 → 旧画面被当作新证据。"""
+        from types import SimpleNamespace
+        out = self.root/'批量'
+        def partial(*args, cwd, **kwargs):
+            (Path(cwd)/'0001.jpg').write_bytes(b'synthetic')
+            return SimpleNamespace(returncode=0)
+        with patch('agent_cli.subprocess.run', side_effect=partial):
+            with self.assertRaisesRegex(ValueError, '无法提取'):
+                agent_cli.frames(self.folder, [1,2], out)
+        self.assertFalse(out.exists())
+        def changed(*args, **kwargs):
+            (self.folder/'录像.mp4').write_bytes(b'Synthetic replacement')
+            agent.publish_ready(self.folder)
+            return partial(*args, **kwargs)
+        with patch('agent_cli.subprocess.run', side_effect=changed):
+            with self.assertRaisesRegex(ValueError, '已更新'):
+                agent_cli.frames(self.folder, [1], out)
+        self.assertFalse(out.exists())
+        for invalid in (self.root, self.folder/'截图'):
+            with self.assertRaisesRegex(ValueError, '新目录'):
+                agent_cli.frames(self.folder, [1], invalid)
+
+    def test_review_shares_inputs_without_shifting_raw_timeline(self):
+        """触发路径：1 → 打开已整理场次 → 问题引用了操作 → 重读整场或把校时后的证据再偏移一次。"""
+        import review_runtime
+        self.complete()
+        # A fresh process has no validated result cached.
+        with patch.object(agent, '_CACHE', agent.OrderedDict()), \
+                patch.object(review_runtime, 'input_payload', wraps=review_runtime.input_payload) as read:
+            payload = session_review_payload(self.folder, desktop=True)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(payload['inputs']['intervals'][0]['start'], 2)
+        evidence = payload['preprocessing']['result']['events'][0]['evidence']
+        self.assertEqual(evidence[1]['start'], 3)
+
     def test_summary_ranges_match_single_reads(self):
         """触发路径：2 → Agent 批量复核多段手柄操作 → 长按跨段、同刻输入、重复或倒序查询 → 操作引用错位。"""
         source = recorder.read(self.folder/'input-events.json')

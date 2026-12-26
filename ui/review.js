@@ -142,7 +142,8 @@
   function initialReviewTime(source,videoDuration){
     const alignment=source?.alignment;
     if(!['measured','manual'].includes(alignment?.source)||!Number.isFinite(alignment.offset_seconds)||Math.abs(alignment.offset_seconds)>30||!(videoDuration>0))return null;
-    const prepared=normalizeInputs(source).gaps.filter(gap=>gap.preparation);
+    // The initial seek only needs aligned gaps, never the full input timeline.
+    const prepared=normalizeInputs({...source,intervals:[],window_states:[]}).gaps.filter(gap=>gap.preparation);
     if(prepared.length!==1)return null;
     const time=prepared[0].end;
     return time>0&&time<videoDuration-.05?time:null;
@@ -687,7 +688,7 @@
   inputUI=installInputReview();
   // Snapshot refresh never replaces the media source or player. A completed
   // transcript can arrive while the video is playing, seeking or paused.
-  let snapshotBusy=false,closed=false,snapshotTimer=null,segmentSignature=JSON.stringify(segments),snapshotRevision=null;
+  let snapshotBusy=false,closed=false,snapshotTimer=null,segmentSignature=JSON.stringify(segments),snapshotRevision=data.revision??null;
   async function refreshSnapshot(){
     if(closed||snapshotBusy||document.hidden||!data.desktop||!root.pywebview?.api?.get_snapshot)return;
     snapshotBusy=true;
@@ -737,9 +738,9 @@
     let findings=null,focusApplied=false;
     // Start at 32 px/second: the ruler shows a 2-second interval per grid cell.
     const state={mode:'keys',device:'auto',scope:'all',tab:initialTab,scale:32,viewStart:0,follow:true,signature:'',revision:0,needsRender:false,quote:null,pinned:false,lastInput:'',renderKey:'',lastClock:-1,stopped:false};
-    let source=normalizeInputs(data.inputs,previewInputOffset),bands=inputVisualBands(source.intervals,source.gaps),packed=packInputIntervals(bands,{scale:state.scale}),index=intervalIndex(source.intervals),displayIndex=intervalIndex(packed.items,'displayEnd'),gapIndex=intervalIndex(source.gaps),quoteIndex=intervalIndex(segments.map((item,i)=>({...item,index:i}))),renderStart=0,raf=0;
-    const packedById=()=>new Map(packed.items.map(item=>[item.id,item]));let displayed=packedById(),packedScale=state.scale;
-    let windowIndex=intervalIndex(source.window_states||[]);
+    // update() builds these once before any tab can render.
+    let source,bands,packed,index,displayIndex,gapIndex,quoteIndex,windowIndex,displayed,packedScale,renderStart=0,raf=0;
+    const packedById=()=>new Map(packed.items.map(item=>[item.id,item]));
     $('inputScope').onchange=()=>{state.scope=$('inputScope').value;update();};
     function duration(){return Math.max(Number.isFinite(video.duration)?video.duration:0,source.duration,segments.at(-1)?.end||0,1);}
     function syncVerticalScroll(){
@@ -1142,14 +1143,17 @@
     root.addEventListener('pointermove',moveGesture,{passive:false});root.addEventListener('pointerup',endGesture);root.addEventListener('pointercancel',cancelGesture);root.addEventListener('blur',blurGesture);
     timeline.addEventListener('lostpointercapture',cancelGesture);document.addEventListener('pointerdown',clearClickSuppression,true);document.addEventListener('click',blockTailClick,true);
     function update(){
-      updateEvents();
-      const next=JSON.stringify([data.inputs,segments,data.transcription,previewInputOffset,state.scope]);if(next===state.signature)return;
+      // Snapshots replace the input object. Compare references instead of
+      // serializing several hundred thousand samples on every alignment edit.
+      const next=[data.inputs,segments,data.transcription,previewInputOffset,state.scope];
+      if(state.signature&&next.every((value,i)=>value===state.signature[i])){updateEvents();return;}
       state.signature=next;state.revision++;source=normalizeInputs(data.inputs,previewInputOffset);windowIndex=intervalIndex(source.window_states||[]);
       $('inputPanel').classList.toggle('is-empty',source.intervals.length===0);
       source=filterInputScope(source,state.scope);bands=inputVisualBands(source.intervals,source.gaps);repack();index=intervalIndex(source.intervals);gapIndex=intervalIndex(source.gaps);
       $('inputScopeLabel').hidden=source.recording_scope!=='all';
       $('inputCaptureNotice').textContent=source.capture_notice||'';$('inputCaptureNotice').hidden=!source.capture_notice;
       const transcript=data.transcription?.state||'ready',isReady=transcript==='ready';quoteIndex=intervalIndex(isReady?segments.map((item,i)=>({...item,index:i})):[]);$('transcriptTab').disabled=!isReady;$('transcriptTab').textContent=isReady?'原话':transcript==='failed'?'转写失败':transcript==='not_started'?'尚未转写':transcript==='no_narration'?'没有口述':'转写中';$('transcriptTab').title=data.transcription?.error||'';
+      updateEvents();
       if(!isReady&&state.tab==='transcript')setTab('inputs');
       const message=inputMessage(),gapCount=source.gaps.filter(gap=>!gap.preparation).length;$('timelineState').textContent=message||`${bands.length} 段记录${gapCount?' · '+gapCount+' 处缺口':''}`;$('timelineState').title=source.error||message||`${source.intervals.length} 个原始采样区间；暖色实线为超过 0.5 秒的长按，深色为短按；虚线浅色为合并活动，短横线为实际输入。内容区滚轮浏览，时间刻度区滚轮缩放。`;
       if(source.input_corrections?.excluded_count){$('timelineState').textContent+=` · 已排除 ${source.input_corrections.excluded_count} 段不可信操作`;$('timelineState').title=source.input_corrections.note;}

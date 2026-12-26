@@ -261,6 +261,22 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(value['data']['video'],(self.folder/'录像.mp4').resolve().as_uri())
             self.assertEqual(review_payload(self.folder,meta,[])['transcription']['state'],'failed')
 
+    def test_initial_snapshot_skips_reread_but_detects_publication_during_open(self):
+        """触发路径：1 → 打开回看窗口 → 首次轮询 → 无变化时重复加载或丢掉刚发布的逐字稿。"""
+        with patch('review_runtime.render_player', side_effect=lambda _, data: render_player(recorder.ROOT, data)):
+            page, payload = prepare_window(self.root, recorder.Session(self.folder))
+        self.assertIn(payload['revision'], page.read_text(encoding='utf-8'))
+        api = ReviewAPI(self.folder, payload)
+        with patch('review_runtime.session_review_payload', side_effect=AssertionError('duplicate load')):
+            self.assertTrue(api.get_snapshot(payload['revision'])['data']['unchanged'])
+        def publish(_, data):
+            recorder.write(self.folder/'录像.whisper.json', dict(segments=[dict(start=1, end=2, text='新原话')]))
+            return render_player(recorder.ROOT, data)
+        with patch('review_runtime.render_player', side_effect=publish):
+            _, old = prepare_window(self.root, recorder.Session(self.folder))
+        refreshed = ReviewAPI(self.folder, old).get_snapshot(old['revision'])['data']
+        self.assertEqual(refreshed['segments'][0]['text'], '新原话')
+
     def test_unchanged_snapshot_uses_only_stat_and_never_reads_large_sidecars(self):
         api=ReviewAPI(self.folder,{})
         first=api.get_snapshot()['data']

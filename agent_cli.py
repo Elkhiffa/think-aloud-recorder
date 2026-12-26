@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import uuid
 
 # Embedded portable Python can put its own app before the invoked script's
@@ -103,6 +104,49 @@ def frame(folder, at, output, width=1280):
                     source='录像.mp4', note='静态画面只证明此时画面，不证明前后过程。')
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def frames(folder, times, output, width=1280, extension='jpg'):
+    """Decode nearby timestamps together. Publish only a complete, current set."""
+    if not isinstance(width, int) or not 320 <= width <= 1920 or extension not in ('jpg', 'png'):
+        raise ValueError('截图需为 JPG 或 PNG，宽度需在 320–1920 之间。')
+    meta, material, revision, _ = protocol._ready(folder)
+    for at in times:
+        protocol._span(dict(start=at, end=at), material['duration'])
+    output = Path(output).resolve()
+    if output.is_relative_to(Path(folder).resolve()) or output.exists():
+        raise ValueError('批量截图需使用场次以外的新目录。')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    video = protocol._path(folder, '录像.mp4')
+    from recorder import FFMPEG, HIDDEN
+    # Path 2: separate distant seeks and bound simultaneous encoders. Keep
+    # the original request numbers for repeated or out-of-order timestamps.
+    groups = []
+    for i, at in sorted(enumerate(times), key=lambda item: item[1]):
+        if not groups or len(groups[-1]) == 12 or at - groups[-1][0][1] > 6:
+            groups.append([])
+        groups[-1].append((i, at))
+    names = [f'{i+1:04d}.{extension}' for i in range(len(times))]
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        for group in groups:
+            base = group[0][1]
+            cmd = [str(FFMPEG), '-nostdin', '-hide_banner', '-loglevel', 'error',
+                   '-filter_threads', '2', '-ss', str(base), '-i', str(video)]
+            for i, at in group:
+                # Seek by presentation time, not by assuming a fixed frame rate.
+                cmd.extend(['-ss', f'{at-base:.6f}', '-map', '0:v:0', '-frames:v', '1',
+                            '-vf', f'scale=min({width}\\,iw):-2',
+                            *(['-q:v', '3'] if extension == 'jpg' else []), names[i]])
+            run = subprocess.run(cmd, cwd=temp, capture_output=True, timeout=40, creationflags=HIDDEN)
+            images = [Path(temp) / names[i] for i, _ in group]
+            if run.returncode or any(not image.is_file() or not image.stat().st_size for image in images):
+                raise ValueError('有时间点无法提取画面，请检查录像和时间。')
+        if protocol._ready(folder)[2] != revision:
+            raise ValueError('提取期间素材已更新，请重试。')
+        os.rename(temp, output)
+    return [dict(path=str(output/name), session_id=meta['id'], revision=revision, at=at,
+                 source='录像.mp4', note='静态画面只证明此时画面，不证明前后过程。')
+            for name, at in zip(names, times)]
 
 
 def main(argv=None):
@@ -344,6 +388,12 @@ def main(argv=None):
     game_windows.add_argument('--set', nargs=2, action='append', metavar=('EXE', 'WINDOW_CLASS'), help='算作游戏的窗口，照列表里的 exe 和 window_class 填；可重复，给出的就是全部')
     transcription = commands.add_parser('transcription-status', help='只读：这一场转写到哪了（recording / pending 继续等；ready 可整理；failed / not_started / no_narration 不会自己完成）')
     transcription.add_argument('session')
+    batch = commands.add_parser('frames', help='批量提取画面，按请求顺序存到新目录')
+    batch.add_argument('session')
+    batch.add_argument('--at', action='append', type=float, required=True, help='录像秒数，可重复')
+    batch.add_argument('--output', required=True, help='场次以外尚不存在的目录')
+    batch.add_argument('--width', type=int, default=1280)
+    batch.add_argument('--format', choices=('jpg','png'), default='jpg')
     for name in ('publish', 'status', 'evidence', 'quote-words', 'claim', 'reprocess', 'renew', 'fail', 'validate', 'submit', 'frame'):
         command = commands.add_parser(name)
         command.add_argument('session')
@@ -572,6 +622,8 @@ def main(argv=None):
             value = protocol.fail(args.session, args.token, args.reason)
         elif name == 'frame':
             value = frame(args.session, args.at, args.output, args.width)
+        elif name == 'frames':
+            value = frames(args.session, args.at, args.output, args.width, args.format)
         elif name == 'clip':
             from clip_export import make_clip
             value = make_clip(args.session, args.start, args.end, args.output, args.width, args.sheet)

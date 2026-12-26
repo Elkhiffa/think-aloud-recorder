@@ -339,13 +339,15 @@ def _ready(folder):
     return meta, material, revision, manifest
 
 
-def _normalized_inputs(folder, meta, duration, alignment=None):
+def _normalized_inputs(folder, meta, duration, alignment=None, *, read_inputs=None):
     from review_runtime import input_payload
     path = _path(folder, 'input-events.json')
     if path.is_file() and path.stat().st_size > 128 * 1024 * 1024:
         return dict(state='failed', intervals=[], gaps=[], window_states=[],
                     error='操作文件过大，接口未展开；不能据此推断没有操作。')
-    inputs = input_payload(folder, meta)
+    # The review also needs the original, unshifted intervals. Shifted rows
+    # and lists below are new, so only the outer mapping needs a copy.
+    inputs = dict(read_inputs()) if read_inputs is not None else input_payload(folder, meta)
     if alignment is not None:
         inputs['alignment'] = alignment
     offset = inputs['alignment']['offset_seconds']
@@ -525,7 +527,7 @@ def evidence(folder, start=None, end=None):
     return value
 
 
-def validate_result(folder, value, meta=None, material=None, revision=None):
+def validate_result(folder, value, meta=None, material=None, revision=None, *, read_inputs=None):
     """Validate references and return an allowlisted, display-safe projection."""
     if meta is None:
         meta, material, revision, _ = _ready(folder)
@@ -583,7 +585,8 @@ def validate_result(folder, value, meta=None, material=None, revision=None):
             raise ValueError('未检查操作记录，不能引用操作证据。')
         if input_rows is None:
             alignment = analysis_context['alignment'] if analysis_context is not None else None
-            input_rows = {r['id']: r for r in _normalized_inputs(folder, meta, duration, alignment)['intervals']}
+            aligned = _normalized_inputs(folder, meta, duration, alignment, read_inputs=read_inputs)
+            input_rows = {r['id']: r for r in aligned['intervals']}
         source = input_rows.get(item.get('ref')) if isinstance(item.get('ref'), str) else None
         if source is None:
             raise ValueError('操作引用不存在或已被撤销。')
@@ -1242,7 +1245,7 @@ def _digest(result):
     return dict(kinds=kinds, quote=quote, event_titles=titles)
 
 
-def _status(folder, meta, validate=True):
+def _status(folder, meta, validate=True, *, read_inputs=None):
     meta, material, revision, complete = _identity(folder, meta)
     try:
         marker = _load(folder, READY)
@@ -1265,7 +1268,7 @@ def _status(folder, meta, validate=True):
             if not validate:
                 # Path 1: the session list never presents an unvalidated result as complete.
                 return dict(CHECKING)
-            result = validate_result(folder, raw, meta, material, revision)
+            result = validate_result(folder, raw, meta, material, revision, read_inputs=read_inputs)
             from event_edits import project
             try:
                 result, editing = project(folder, result, _file_hash(_path(folder, RESULT)))
@@ -1386,7 +1389,7 @@ def agent_status(folder):
     return value
 
 
-def preprocessing_status(folder, meta=None, include_result=False, annotate=True):
+def preprocessing_status(folder, meta=None, include_result=False, annotate=True, *, read_inputs=None):
     """Bounded cache: polling never re-reads an unchanged large sidecar.
 
     annotate adds what review and the desk draw beside the result (activity names, bugs); library queries skip it."""
@@ -1410,7 +1413,7 @@ def preprocessing_status(folder, meta=None, include_result=False, annotate=True)
         value = _stored_result(key, signature)
         if value is None:
             try:
-                value = _status(folder, meta)
+                value = _status(folder, meta, read_inputs=read_inputs)
             except Exception:
                 # Path 1: an invalid result stays invalid until one of its files changes; polling does not revalidate it.
                 value = _unavailable(folder)

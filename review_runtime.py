@@ -10,6 +10,7 @@ import time
 import uuid
 import re
 import hashlib
+from functools import cache
 from app_paths import open_externally
 from session_metadata import session_title, session_presentation, rename_session as rename_session_metadata
 
@@ -225,12 +226,19 @@ def review_payload(folder, meta, segments, *, desktop=False):
         narration = audio.as_uri() if desktop else '口述.flac'
     except (OSError, ValueError):
         pass
+    # Limit reuse to this response. On a cache miss let validation take its
+    # snapshot before loading inputs, then reuse the same data for the timeline.
+    @cache
+    def read_inputs():
+        return input_payload(folder, meta)
+
+    preprocessing = preprocessing_status(folder, meta, include_result=True, read_inputs=read_inputs)
     return dict(id=str(meta.get('id', Path(folder).name)), **session_presentation(meta),
                 game=str(meta.get('game', '')),
                 created=str(meta.get('created', '')), test=bool(meta.get('test')),
                 vault_path=str(Path(folder).resolve().parent.parent) if desktop else '../..',
-                inputs=input_payload(folder, meta), video_display=video_display_payload(folder),
-                preprocessing=preprocessing_status(folder, meta, include_result=True),
+                inputs=read_inputs(), video_display=video_display_payload(folder),
+                preprocessing=preprocessing,
                 transcription={'state': transcription_state, 'error': transcription_error},
                 segments=clean, speakers=speaker_payload(folder,meta,clean), narration=narration, desktop=desktop,
                 video=contained_file(folder, '录像.mp4').as_uri() if desktop else '录像.mp4')
@@ -290,10 +298,30 @@ def render_player(root, payload):
     return re.sub(r'%%([A-Z_]+)%%', lambda match: values[match[1]], read('player.html'))
 
 
+def _snapshot_revision(folder, expiry=None):
+    files = []
+    for name in ('session.json', '录像.whisper.json', 'input-events.json', 'input-events.corrections.json',
+                 '录像.mp4', '口述.flac', 'agent-ready.json', 'agent-state.json', 'experience-events.json',
+                 'experience-event-edits.json', 'front-windows.json', 'input-events.revocation.json'):
+        try:
+            info = (folder / name).stat()
+            files.append((name, info.st_mtime_ns, info.st_size))
+        except FileNotFoundError:
+            files.append((name, 'missing'))
+    if _number(expiry):
+        files.append(('agent_lease_expired', time.time() >= expiry))
+    # Only the fingerprint crosses the bridge, never native paths or user content.
+    return hashlib.sha256(json.dumps(files, ensure_ascii=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
 def prepare_window(root, session, initial_time=None, focus=None):
     # The processing lock can span hours of transcription. Readers only consume
     # atomically published files, so opening a video never waits on that lock.
+    # Fingerprint before reading so a concurrent publication still triggers a
+    # refresh. An active lease adds its expiry on the first desktop poll.
+    revision = _snapshot_revision(Path(session.path))
     payload = session_review_payload(session.path, desktop=True)
+    payload['revision'] = revision
     if initial_time is not None:
         # Path 1: an insight evidence card opens this review at the cited moment.
         if type(initial_time) not in (int, float) or not math.isfinite(initial_time) or initial_time < 0:
@@ -428,25 +456,9 @@ class ReviewAPI:
         self._ready.set()
         return {'ok': True}
 
-    def _snapshot_revision(self):
-        files=[]
-        for name in ('session.json','录像.whisper.json','input-events.json','input-events.corrections.json',
-                     '录像.mp4','口述.flac','agent-ready.json','agent-state.json','experience-events.json','experience-event-edits.json'):
-            try:
-                info=(self._folder/name).stat()
-                files.append((name,info.st_mtime_ns,info.st_size))
-            except FileNotFoundError:
-                files.append((name,'missing'))
-        expiry=self._payload.get('preprocessing',{}).get('expires_at')
-        if _number(expiry):
-            files.append(('agent_lease_expired',time.time()>=expiry))
-        # Names are fixed protocol fields; neither native paths nor user content
-        # crosses the bridge as part of this inexpensive version fingerprint.
-        return hashlib.sha256(json.dumps(files,ensure_ascii=True,separators=(',',':')).encode('utf-8')).hexdigest()
-
     def get_snapshot(self, known_revision=None):
         try:
-            revision=self._snapshot_revision()
+            revision = _snapshot_revision(self._folder, self._payload.get('preprocessing', {}).get('expires_at'))
             if isinstance(known_revision,str) and known_revision==revision:
                 return {'ok': True,'data': {'unchanged': True,'revision': revision}}
             payload = session_review_payload(self._folder, desktop=True)
