@@ -54,6 +54,8 @@ class AgentProtocolTests(unittest.TestCase):
 
     def test_input_correction_revises_evidence_preserves_analysis_and_exports_notice(self):
         self.complete()
+        index = agent.InputSummaryIndex(self.folder)
+        self.assertEqual(index.query([[0,12]])[0]['raw_intervals'], 1)
         original = (self.folder / 'experience-events.json').read_bytes()
         api = ReviewAPI(self.folder, {})
         before = api.get_snapshot()['data']['revision']
@@ -65,6 +67,9 @@ class AgentProtocolTests(unittest.TestCase):
         self.assertEqual(agent.preprocessing_status(self.folder)['state'], 'stale')
         manifest = agent.publish_ready(self.folder)
         self.assertNotEqual(manifest['revision'], self.manifest['revision'])
+        with self.assertRaisesRegex(ValueError, '已更新'):
+            index.query([[0,12]])
+        self.assertEqual(agent.InputSummaryIndex(self.folder).query([[0,12]])[0]['raw_intervals'], 0)
         evidence = agent.evidence(self.folder, 0, 12)
         self.assertEqual(evidence['inputs']['intervals'], [])
         self.assertEqual(evidence['inputs']['input_corrections']['excluded_count'], 1)
@@ -341,6 +346,66 @@ class AgentProtocolTests(unittest.TestCase):
         self.assertEqual(output.returncode,0,output.stderr)
         self.assertEqual(json.loads(output.stdout)['data']['state'],'failed')
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()),before,'read-only')
+
+    def test_summary_ranges_match_single_reads(self):
+        """触发路径：2 → Agent 批量复核多段手柄操作 → 长按跨段、同刻输入、重复或倒序查询 → 操作引用错位。"""
+        source = recorder.read(self.folder/'input-events.json')
+        source['intervals'] = [dict(start=1, end=10, code='hold', device='keyboard')]
+        source['intervals'] += [dict(start=2, end=2.2, code='A', device='xbox', direction='N')] * 600
+        source['intervals'] += [dict(start=2, end=3, code='B', device='xbox'),
+                                dict(start=0, end=1, code='C', device='xbox')]
+        recorder.write(self.folder/'input-events.json', source)
+        agent.publish_ready(self.folder)
+        ranges = [(11, 12), (2, 3), (0, 0), (3, 4), (2, 3)]
+        expected = [agent.input_summary(self.folder, a, b) for a,b in ranges]
+        args = [arg for a,b in ranges for arg in ('--range', str(a), str(b))]
+        run = subprocess.run([sys.executable,'-B','-X','utf8',agent_cli.__file__,'inputs-summary',
+                              str(self.folder),*args],capture_output=True,check=True)
+        self.assertEqual(json.loads(run.stdout), dict(ok=True, data=expected))
+        self.assertEqual(expected[0]['segments'][0]['first_ref'], 'i0000001')
+        self.assertEqual(expected[3]['segments'][1]['last_ref'], 'i0000601')
+
+    def test_summary_stream_reuses_inputs_and_rejects_changed_offset(self):
+        """触发路径：2 → Agent 连续追查操作 → 回看里修改偏移后再查 → 旧索引会把操作归到错误时刻。"""
+        from contextlib import redirect_stdout
+        from io import StringIO
+        def queries():
+            yield '[[0, 4], [8, 10]]\n'
+            yield '[[2, 3]]\n'
+            update_metadata(self.folder, dict(input_offset_seconds=2))
+            yield '[[2, 3]]\n'
+        expected = agent.input_summary(self.folder, 2, 3)
+        output = StringIO()
+        with patch.object(agent, '_normalized_inputs', wraps=agent._normalized_inputs) as read, \
+                patch('sys.stdin', queries()), redirect_stdout(output):
+            code = agent_cli.main(['inputs-summary', str(self.folder), '--stream'])
+        first, second, changed = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual((code, read.call_count, len(first['data'])), (1, 1, 2))
+        self.assertEqual(second, dict(ok=True, data=[expected]))
+        self.assertFalse(changed['ok'])
+        self.assertIn('已更新', changed['error'])
+
+    def test_summary_rejects_invalid_batch_before_loading(self):
+        """触发路径：2 → Agent 提交一批区间 → 其中一段越界或总量超过十分钟 → 错误请求也解析整场并返回部分证据。"""
+        update_metadata(self.folder, dict(media=dict(duration=1200)))
+        agent.publish_ready(self.folder)
+        with patch.object(agent, '_normalized_inputs') as read:
+            for ranges in ([], [[1,2],[3,2]], [[0,300],[301,602]], [[1,1201]], [[1]], [[0, float('nan')]]):
+                with self.assertRaises(ValueError):
+                    agent.InputSummaryIndex(self.folder).query(ranges)
+            read.assert_not_called()
+
+    def test_summary_rejects_source_changed_during_read(self):
+        """触发路径：2 → 查询操作时场次重新发布 → 录像变化 → 混用两个素材版本的证据。"""
+        read = agent._normalized_inputs
+        def replace_recording(*args):
+            data = read(*args)
+            (self.folder/'录像.mp4').write_bytes(b'Synthetic replacement')
+            agent.publish_ready(self.folder)
+            return data
+        with patch.object(agent, '_normalized_inputs', side_effect=replace_recording):
+            with self.assertRaisesRegex(ValueError, '已更新'):
+                agent.InputSummaryIndex(self.folder).query([[1, 2]])
 
     def test_evidence_aligns_inputs_preserves_speaker_identity_and_original_text(self):
         value=agent.evidence(self.folder,2,4)

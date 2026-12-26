@@ -370,16 +370,82 @@ def _normalized_inputs(folder, meta, duration, alignment=None):
     return inputs
 
 
-def input_summary(folder, start, end, gap=0.5):
-    """Merge runs of the same control into readable segments; refs stay citable as input evidence."""
-    meta, material, revision, _ = _ready(folder)
-    _span(dict(start=start, end=end), material['duration'])
-    # 路径 2：手柄场的摇杆采样一秒几十条，原始区间读不了；按同一按键或摇杆、短间隔的连续记录合并。
-    if end - start > 600:
+def _summary_ranges(ranges, duration):
+    if not isinstance(ranges, list) or not ranges:
+        raise ValueError('请提供操作区间，例如 [[2, 5], [10, 12]]。')
+    seconds = 0
+    for span in ranges:
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            raise ValueError('每个操作区间需要开始和结束秒数。')
+        start, end = span
+        _span(dict(start=start, end=end), duration)
+        seconds += end - start
+    if seconds > 600:
         raise ValueError('每次最多汇总 10 分钟的操作记录。')
+
+
+def input_summary(folder, start, end, gap=0.5):
+    """Single reads don't need to build an index."""
+    meta, material, revision, _ = _ready(folder)
+    _summary_ranges([(start, end)], material['duration'])
     inputs = _normalized_inputs(folder, meta, material['duration'])
     rows = sorted((row for row in inputs.get('intervals', []) if row['end'] >= start and row['start'] <= end),
                   key=lambda row: row['start'])
+    return _summarize(meta, revision, inputs, rows, start, end, gap)
+
+
+class InputSummaryIndex:
+    """One session per reader. No event data is saved outside the process."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.signature = None
+
+    def _snapshot(self):
+        from review_runtime import input_alignment
+        meta, material, revision, _ = _ready(self.folder)
+        # Path 2: the revision omits presentation settings. Both alignment and
+        # foreground selection can change while an agent is reading the session.
+        signature = (revision, input_alignment(meta), meta.get('game_windows'),
+                     (meta.get('settings') or {}).get('record_inputs'),
+                     _stats(self.folder, ('front-windows.json',)))
+        if self.signature is not None and self.signature != signature:
+            raise ValueError('操作记录或场次设置已更新，请重新查询。')
+        return meta, material, signature
+
+    def _build(self, meta, duration):
+        inputs = _normalized_inputs(self.folder, meta, duration)
+        self.info = {k: inputs[k] for k in ('state', 'alignment', 'capture_notice') if k in inputs}
+        rows = inputs['intervals']
+        # Assign references before the stable sort. A long press may start
+        # many blocks earlier, so skip a block only if its last release is past.
+        rows.sort(key=lambda row: row['start'])
+        self.blocks = []
+        for i in range(0, len(rows), 512):
+            block = rows[i:i+512]
+            self.blocks.append((block[0]['start'], max(row['end'] for row in block), block))
+
+    def _rows(self, start, end):
+        for first, last, block in self.blocks:
+            if first > end:
+                break
+            if last >= start:
+                yield from (row for row in block if row['end'] >= start and row['start'] <= end)
+
+    def query(self, ranges):
+        meta, material, signature = self._snapshot()
+        _summary_ranges(ranges, material['duration'])
+        if self.signature is None:
+            self._build(meta, material['duration'])
+            self.signature = signature
+        results = [_summarize(meta, signature[0], self.info, list(self._rows(a, b)), a, b)
+                   for a, b in ranges]
+        self._snapshot()
+        return results
+
+
+def _summarize(meta, revision, inputs, rows, start, end, gap=0.5):
+    """Merge runs of the same control into readable segments; refs stay citable as input evidence."""
     segments = []
     for row in rows:
         last = segments[-1] if segments else None

@@ -324,8 +324,12 @@ def main(argv=None):
     naming.add_argument('--apply', action='store_true', help='原子保存具体内容标签与名称，保留手动前缀并更新自动摘要；默认仅预览')
     inputs_summary = commands.add_parser('inputs-summary', help='把同一按键或摇杆的连续操作合并成可读区段；首尾编号可作证据引用')
     inputs_summary.add_argument('session')
-    inputs_summary.add_argument('--start', type=float, required=True)
-    inputs_summary.add_argument('--end', type=float, required=True)
+    inputs_summary.add_argument('--start', type=float)
+    inputs_summary.add_argument('--end', type=float)
+    inputs_summary.add_argument('--range', dest='ranges', type=float, nargs=2, action='append',
+                                metavar=('START', 'END'), help='按顺序汇总多段，可重复，本批合计最多 600 秒')
+    inputs_summary.add_argument('--stream', action='store_true',
+                                help='复用本场索引，每行输入一批区间如 [[2,5],[10,12]]，每行返回一批，输入结束即退出')
     clip = commands.add_parser('clip', help='截一段录像，画面下方带操作记录，存成 MP4，用于依赖操作才看得懂的问题；只读场次')
     clip.add_argument('session')
     clip.add_argument('--start', type=float, required=True)
@@ -575,7 +579,20 @@ def main(argv=None):
             from clip_export import build_clips
             value = build_clips(args.session)
         elif name == 'inputs-summary':
-            value = protocol.input_summary(args.session, args.start, args.end)
+            if args.stream or args.ranges:
+                if args.start is not None or args.end is not None or (args.stream and args.ranges):
+                    inputs_summary.error('--start/--end、--range、--stream 三种用法不能混用。')
+                index = protocol.InputSummaryIndex(args.session)
+                if args.stream:
+                    for line in sys.stdin:
+                        batch = index.query(json.loads(line))
+                        print(json.dumps(dict(ok=True, data=batch), ensure_ascii=False, allow_nan=False), flush=True)
+                    return 0
+                value = index.query(args.ranges)
+            else:
+                if args.start is None or args.end is None:
+                    inputs_summary.error('单段查询请同时提供 --start 和 --end。')
+                value = protocol.input_summary(args.session, args.start, args.end)
         elif name == 'name-activities':
             candidate = None
             if args.file:

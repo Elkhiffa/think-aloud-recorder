@@ -139,6 +139,15 @@ v2 保留 v1 的 session_id、revision、summary、coverage、events、questions
 
 `issue_tags` 必须已登记。screen 按界面组命名：出现和上一屏不同的一级或二级页签即为新的一组，编号写 `组名/一级页签/二级页签`（组名取上一屏打开它时的入口文字；新界面有自己的标题且与入口不同时写 `入口名（标题）`，如 `活动（燕语江湖）/活动`；入口只是“前往”“查看”类动作按钮时用标题；入口与界面都没有文字、或入口文字随状态变化时，暂定组名并交用户确认），这一组里打开的侧窗、弹窗写在组下；可为 null。存在游戏目录时，非空 screen 必须在目录中，目录里还没有的新界面标 `screen_proposed: true`，由跨场次整理按同一规则收入目录，原写法记为别名；同一组界面可从多个入口进入时只保留一个编号，其他入口的写法记为别名。界面之间可以交叉跳转，跳转经过的界面组按顺序写在可选的 `route` 列表，同组内切页签、开侧窗不记；screen 只放最终所在界面。`catalog-rename VAULT GAME OLD NEW` 把目录里的界面改为新编号，旧编号保留为别名。screen 为 null 时可用 `screen_context` 说明原因：`hud`（HUD、战斗、大世界）、`multi_screen`（跨多个界面的总体评价）、`outside_game`（游戏外窗口）、`unknown`。elements 记录画面上的文字，不要求在目录中登记。`validate`、`submit`、`status` 均支持 v2，提交和状态返回实例数量。回看在所属事件下显示中文类型、陈述、标签，以及分别定位原话起点和所指起点的“说”“指”按钮；指向本场之前的只显示说明，有对照时刻的另有“对照”按钮。人工校准仍仅作用于事件。
 
+### 批量查询操作摘要
+
+`inputs-summary SESSION --start 2 --end 5` 的 `data` 仍是单段摘要。多段查询有两种用法，均按请求顺序返回摘要数组，保留重复区间。每批各段时长相加最多 600 秒，任一段无效时整批失败。
+
+- 已知时间点时，`inputs-summary SESSION --range 2 5 --range 10 12` 一次读取整场，分别汇总两段。
+- 连续追问时，`inputs-summary SESSION --stream` 从标准输入逐行读取 JSON，例如第一行 `[[2,5],[10,12]]`，第二行 `[[4,6]]`。每行对应一行 JSON 回复。首批建立内存索引，同一进程内复用，输入结束即退出，不写场次文件。请求出错、素材版本或操作同步设置变化时返回 `ok=false` 并退出。
+
+区间按录像秒数查询，包含与起点或终点相交的操作。跨段长按可在多段出现，操作引用沿用全场编号。摘要不判断操作时游戏是否在前台，前后台时间段见 `evidence` 的 `coverage.window_states`。
+
 ### 分析快照与旧结果
 
 新提交由程序写入 `analysis_context: {alignment, recorder_speaker}`。校验与投影按该快照解释操作证据；当前设置变化只生成 notice。旧公式的 ready、result 和人工校准 source_revision 继续兼容。旧结果没有快照时，回看设置入口在修改前确认旧 revision 与当前上下文一致，然后写 `analysis-context.json: {result_sha256, alignment, recorder_speaker}`；结果原文件不改写，校准摘要绑定保持不变。读取顺序为结果内快照、SHA 匹配的旁车、当前设置。真实素材变化仍使结果过期。
