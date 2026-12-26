@@ -4,6 +4,7 @@ from datetime import datetime
 import json, os, re, shutil, subprocess, time, uuid, zipfile, hashlib, math, base64
 import av
 from media_runtime import resolve_ffmpeg
+from portable_config import NVENC_ENCODER, NVENC_PROFILE
 import obsws_python as obs
 from obsws_python.error import OBSSDKRequestError
 import functools,msvcrt,threading
@@ -14,7 +15,7 @@ ROOT=Path(__file__).resolve().parent
 FFMPEG=resolve_ffmpeg(ROOT)
 HIDDEN=0x08000000 if os.name=='nt' else 0
 PRESETS={'均衡 1080p30':(1920,1080,30),'流畅 1080p60':(1920,1080,60),'省空间 720p30':(1280,720,30)}
-SESSION_SETTING_KEYS=('game','language','preset','source','window','monitor','mic',
+SESSION_SETTING_KEYS=('game','language','preset','encoder','source','window','monitor','mic',
     'model','device','compute_type','transcription_provider','hotwords','qwen_region','qwen_model','record_inputs')
 _obs_process_lock=threading.RLock()
 _owned_obs={}
@@ -422,7 +423,7 @@ def shutdown_owned_obs(root):
                     if request=='get_replay_buffer_status' and error.code==604:continue
                     raise
                 if getattr(status,'output_active',None) is not False:return {'status':'output_active_or_unknown'}
-            if (connection.get_profile_list().current_profile_name!='Experience'
+            if (connection.get_profile_list().current_profile_name not in ('Experience',NVENC_PROFILE)
                     or connection.get_scene_collection_list().current_scene_collection_name!='Experience'):
                 return {'status':'configuration_changed'}
             if not _stock_obs_environment(root,owned):return {'status':'custom_outputs_unverified'}
@@ -454,14 +455,47 @@ def shutdown_owned_obs(root):
             if connection is not None:
                 try:connection.disconnect()
                 except Exception:pass
-def ensure_idle(r):
+def ensure_idle(r,profile='Experience'):
     recording,streaming=wait_obs_ready(r)
     if recording.output_active: raise RuntimeError('OBS 已在录制，未覆盖或停止它。请先处理当前场次。')
     if streaming.output_active: raise RuntimeError('专用 OBS 正在推流，请先停止推流。')
-    if r.get_profile_list().current_profile_name!='Experience':
-        r.set_current_profile('Experience');wait_obs_ready(r)
+    if profile and r.get_profile_list().current_profile_name!=profile:
+        r.set_current_profile(profile)
+        recording,streaming=wait_obs_ready(r)
+        if recording.output_active or streaming.output_active or r.get_profile_list().current_profile_name!=profile:
+            raise RuntimeError('OBS 未能确认空闲的录制配置，已取消开始。')
     if r.get_scene_collection_list().current_scene_collection_name!='Experience':
         r.set_current_scene_collection('Experience');wait_obs_ready(r)
+
+
+def _nvenc_supported():
+    """Use this OBS build's driver probe without opening a recording."""
+    probe=ROOT/'tools/obs/bin/64bit/obs-nvenc-test.exe'
+    try:
+        result=subprocess.run([str(probe)],cwd=probe.parent,capture_output=True,
+                              creationflags=HIDDEN,timeout=5)
+    except (OSError,subprocess.TimeoutExpired):
+        # Path 5: a missing helper or unresponsive driver must not block x264.
+        return False
+    report=result.stdout.decode('utf-8','replace')
+    h264=report.partition('[h264]')[2].partition('[')[0]
+    return (result.returncode==0 and 'nvenc_supported=true' in report.splitlines()
+            and 'codec_supported=1' in h264.splitlines())
+
+
+def _recording_profile(r,c):
+    if (c.get('encoder')=='nvenc' and _nvenc_supported()
+            and NVENC_PROFILE in r.get_profile_list().profiles):
+        try:
+            ensure_idle(r,NVENC_PROFILE)
+            if r.get_profile_parameter('AdvOut','RecEncoder').parameter_value==NVENC_ENCODER:
+                return NVENC_PROFILE
+        except OBSSDKRequestError:
+            # Path 1: OBS rejected the optional profile. Recheck idle before switching.
+            pass
+    return 'Experience'
+
+
 def add(r,name,kind,settings,enabled=True):
     existing={i['inputName'] for i in r.get_input_list().inputs}
     if name in existing: r.set_input_settings(name,settings,True)
@@ -623,8 +657,11 @@ def fit_recording_source(r,item,preset):
     return dict(source_width=sw,source_height=sh,width=w,height=h)
 
 
-def configure_scene(r,c,test_file=None,mark=None):
-    ensure_idle(r)
+def configure_scene(r,c,test_file=None,mark=None,*,profile='Experience'):
+    ensure_idle(r,profile)
+    expected_encoder=NVENC_ENCODER if profile==NVENC_PROFILE else 'obs_x264'
+    if r.get_profile_parameter('AdvOut','RecEncoder').parameter_value!=expected_encoder:
+        raise RuntimeError('OBS 录制编码器与所选配置不符，已取消开始。')
     if r.get_profile_parameter('Output','Mode').parameter_value!='Advanced' or r.get_profile_parameter('AdvOut','RecTracks').parameter_value!='3':
         raise RuntimeError('OBS 专用配置必须录制第 1、2 两条音轨，当前配置已改变。请恢复 Experience 配置后重试。')
     for i in r.get_input_list().inputs:r.remove_input(i['inputName'])
@@ -994,11 +1031,12 @@ class Session:
         report('正在启动录像')
         with obs_connection() as r:
             _mark(mark,'obs_connect')
-            ensure_idle(r)
+            ensure_idle(r,profile=None)
             vault=Path(c['vault']);vault.mkdir(parents=True,exist_ok=True)
             if shutil.disk_usage(vault).free<5*1024**3:raise RuntimeError('保存盘可用空间不足 5 GB。请清理或更换保存位置。')
             _mark(mark,'idle_and_space')
-            video_geometry=configure_scene(r,c,test_file,mark)
+            profile=_recording_profile(r,c)
+            video_geometry=configure_scene(r,c,test_file,mark,profile=profile)
             ident=datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:6]
             game=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',c['game']).strip(' .')[:60] or '自由探索'
             folder=vault/'场次'/f'{ident} {game}';folder.mkdir(parents=True)
@@ -1013,9 +1051,28 @@ class Session:
                     try:s._input_clock_events=_InputClockEvents(r)
                     except Exception:pass
                 _mark(mark,'input_prepare')
-                r.send('SetRecordDirectory',{'recordDirectory':str(folder)})
-                s.update(state='录制中',started=time.time())
-                r.start_record()
+                def start_output(selected):
+                    r.send('SetRecordDirectory',{'recordDirectory':str(folder)})
+                    s.update(state='录制中',started=time.time(),
+                             encoder='nvenc' if selected==NVENC_PROFILE else 'x264')
+                    r.start_record()
+                try:
+                    start_output(profile)
+                except OBSSDKRequestError as error:
+                    # Path 5: only an explicit start rejection with no output can
+                    # be retried. Never restart on a lost reply or mid-session.
+                    if (profile!=NVENC_PROFILE or error.req_name!='StartRecord'
+                            or error.code==500 or r.get_record_status().output_active is not False
+                            or any(folder.glob('*.mkv'))):
+                        raise
+                    report('硬件编码未启动，正在改用软件编码')
+                    window=c.get('window')
+                    geometry=configure_scene(r,c,test_file,mark)
+                    # The input listeners have already bound to this exact window.
+                    if window!=c.get('window'):
+                        raise RuntimeError('切换编码时游戏窗口已变化，请重新开始录制。')
+                    if isinstance(geometry,dict):s.update(video_geometry=geometry)
+                    start_output('Experience')
                 for _ in range(100):
                     before=time.perf_counter()
                     state=r.get_record_status()

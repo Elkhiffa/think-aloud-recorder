@@ -259,7 +259,7 @@ function toStep(f,key){
   for(let i=0;i<4&&f.run('currentStepKey()')!==key;i++){f.elements.get('wizardNext').onclick();assert.equal(f.elements.get('wizardError').textContent,'');}
   assert.equal(f.run('currentStepKey()'),key);
 }
-const GENERAL_KEYS=['source','monitor','mic','preset','language','transcription_provider','record_inputs'];
+const GENERAL_KEYS=['source','monitor','mic','preset','encoder','language','transcription_provider','record_inputs'];
 const GAME_PAYLOAD_KEYS=['name','game','window','vault','hotword_manual','game_hotword_files','playtest_of','playtest_target','expected_vocabulary_revision','confirmed_vault'];
 const mergeFiles=(general,game)=>{const seen=new Set();return [...general,...game].filter(file=>file&&!seen.has(file.id)&&seen.add(file.id));};
 async function settle(){for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));}
@@ -340,11 +340,14 @@ test('actual settings save stores only the edited tab, then polls fresh state be
   assert.equal(f.elements.get('sheetMessage').textContent,'');assert.equal(f.elements.get('wizardNext').classList.contains('hidden'),true);
   assert.equal(f.elements.get('recordButton').disabled,true);
   openGeneral(f);const language=f.elements.get('language');language.value='en';language.listeners.change();
+  const encoder=f.elements.get('encoder');assert.equal(encoder.value,'x264');
+  encoder.value='nvenc';encoder.listeners.change();
   before=f.calls.length;f.elements.get('wizardNext').onclick();await settle();
   calls=f.calls.slice(before);assert.equal(calls[0].name,'save_general');assert.equal(calls[0].args.length,1);
   assert.deepEqual(Object.keys(calls[0].args[0]).filter(key=>![...GENERAL_KEYS,'general_hotword_files','expected_vocabulary_revision','library_root'].includes(key)),[],'a shared save carries no game fields');
   assert.equal(calls[0].args[0].language,'en');assert.equal(calls.at(-1).name,'get_state');
   assert.equal(f.run('store.saved.language'),'en');assert.equal(f.run('store.saved.game'),'Edited preset');
+  assert.equal(f.run('store.saved.encoder'),'nvenc');
   assert.equal(f.calls.some(call=>call.name==='start_recording'),false);
 });
 

@@ -47,6 +47,23 @@ def _free_port():
         return sock.getsockname()[1]
 
 
+NVENC_PROFILE = 'ExperienceNVENC'
+NVENC_ENCODER = 'obs_nvenc_h264_tex'
+
+
+def _recording_profile(root, name, encoder, settings):
+    profile = root / 'tools/obs/config/obs-studio/basic/profiles' / name
+    _write(profile / 'recordEncoder.json', settings)
+    (profile / 'basic.ini').write_text(
+        f'[General]\nName={name}\n\n[Video]\nBaseCX=1920\nBaseCY=1080\n'
+        'OutputCX=1920\nOutputCY=1080\nFPSType=0\nFPSCommon=30\n\n'
+        '[Output]\nMode=Advanced\nFilenameFormatting=%CCYY-%MM-%DD_%hh-%mm-%ss\n\n'
+        f'[AdvOut]\nRecType=Standard\nRecFormat2=mkv\nRecEncoder={encoder}\nRecTracks=3\n'
+        'RecAudioEncoder=ffmpeg_aac\nTrack1Bitrate=192\nTrack2Bitrate=160\n'
+        'RecFilePath=' + str(root / 'staging') + '\n\n'
+        '[Audio]\nSampleRate=48000\nChannelSetup=Stereo\n', encoding='utf-8')
+
+
 def _setup_obs(root, cfg):
     obs = root / 'tools/obs/config/obs-studio'
     _write(obs / 'plugin_config/obs-websocket/config.json', {
@@ -59,17 +76,7 @@ def _setup_obs(root, cfg):
              '[BasicWindow]\nWarnBeforeStartingStream=true\n')
     (obs / 'global.ini').write_text(basic, encoding='utf-8')
     (obs / 'user.ini').write_text(basic, encoding='utf-8')
-    profile = obs / 'basic/profiles/Experience'
-    profile.mkdir(parents=True, exist_ok=True)
-    (profile / 'basic.ini').write_text(
-        '[General]\nName=Experience\n\n[Video]\nBaseCX=1920\nBaseCY=1080\n'
-        'OutputCX=1920\nOutputCY=1080\nFPSType=0\nFPSCommon=30\n\n'
-        '[Output]\nMode=Advanced\nFilenameFormatting=%CCYY-%MM-%DD_%hh-%mm-%ss\n\n'
-        '[AdvOut]\nRecType=Standard\nRecFormat2=mkv\nRecEncoder=obs_x264\nRecTracks=3\n'
-        'RecAudioEncoder=ffmpeg_aac\nTrack1Bitrate=192\nTrack2Bitrate=160\n'
-        'RecFilePath=' + str(root / 'staging') + '\n\n'
-        '[Audio]\nSampleRate=48000\nChannelSetup=Stereo\n', encoding='utf-8')
-    _write(profile / 'recordEncoder.json', {
+    _recording_profile(root, 'Experience', 'obs_x264', {
         'rate_control': 'CRF', 'crf': 20, 'preset': 'veryfast', 'profile': 'high',
     })
     _write(obs / 'basic/scenes/Experience.json', {
@@ -126,6 +133,13 @@ def initialize(root, identity=None):
                 time.sleep(.1)
         try:
             _initialize_locked(root, identity or machine_identity())
+            # Upgrades retain Experience and the existing WebSocket connection.
+            # OBS enumerates profiles at startup, before a user can change settings.
+            profile = root / 'tools/obs/config/obs-studio/basic/profiles' / NVENC_PROFILE
+            if not (profile / 'basic.ini').exists():
+                _recording_profile(root, NVENC_PROFILE, NVENC_ENCODER, {
+                    'rate_control': 'CQP', 'cqp': 23, 'profile': 'high',
+                })
         finally:
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)

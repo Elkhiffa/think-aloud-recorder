@@ -117,7 +117,7 @@ class WindowSceneTests(unittest.TestCase):
         sources = {}
         lists = deepcopy(window_lists)
         client.get_profile_parameter.side_effect = lambda section, key: SimpleNamespace(
-            parameter_value='Advanced' if key == 'Mode' else '3')
+            parameter_value={'Mode':'Advanced','RecTracks':'3','RecEncoder':'obs_x264'}[key])
         client.get_input_list.side_effect = lambda: SimpleNamespace(inputs=[
             dict(inputName=name) for name in sources])
 

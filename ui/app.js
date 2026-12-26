@@ -126,7 +126,7 @@ function renderHome(){
  const errors=Array.isArray(r.errors)?r.errors:[];
  let label=store.presets.length?'':'先在设置里添加一个游戏',button='开始录制';
  if(recording){
-  label='';
+  label=a.encoder==='nvenc'?'硬件编码 · NVENC':a.encoder==='x264'&&store.saved.encoder==='nvenc'?'本场已回退到软件编码':'';
   button=store.saved.transcription_provider==='later'?'结束并保存':'结束录制';
  }else if(foreground){
   label=a.status||'正在处理';button=a.kind==='starting'?'正在开始…':a.kind==='saving'?'正在保存…':'正在处理…';
@@ -323,7 +323,7 @@ let componentSyncShown='';
 function renderComponentSync(){const s=store.snapshot?.component_sync;if(!s||s.id===componentSyncShown)return;componentSyncShown=s.id;const parts=[];if(s.skills?.length)parts.push('分析 skill 已同步到 '+s.skills.join('、'));if(s.ocr==='downloading')parts.push('识别组件正在后台下载新版本');parts.push(...(s.errors||[]));if(parts.length)notify('已更新到 '+s.version+'：'+parts.join('；')+'。');}
 function renderControls(){renderHome();renderUpdates();renderUpdateBadge();renderComponentSync();const locked=!store.connected||store.requestPending||store.busy;$('#recordButton').disabled=store.recording?(!store.connected||store.requestPending||!!store.activity.busy):!store.canStart;$('#settingsButton').disabled=!store.connected||store.requestPending||store.busy&&!sheetOpen();$('#openVault').disabled=!store.connected||store.requestPending||!store.activeId;
  const requestLocked=!store.connected||store.requestPending||saving;const conflict=store.recording||!!store.activity.busy&&store.activity.kind!=='devices';const fieldsLocked=requestLocked||conflict;
- ['game','source','target','monitor','mic','preset','language','hotwords','cloudKey','playtestOn','playtestTarget'].forEach(id=>$('#'+id).disabled=fieldsLocked);$('#playtestOf').disabled=fieldsLocked||sheetMode==='settings';
+ ['game','source','target','monitor','mic','preset','encoder','language','hotwords','cloudKey','playtestOn','playtestTarget'].forEach(id=>$('#'+id).disabled=fieldsLocked);$('#playtestOf').disabled=fieldsLocked||sheetMode==='settings';
  $$('[data-provider]').forEach(button=>button.disabled=fieldsLocked);renderInputRecording(fieldsLocked);
  ['chooseVault','chooseHotwordFiles','chooseGameHotwordFiles','chooseLibrary','deleteGame','existingModel','modelLocation','verifyCloud','reconnectEngine'].forEach(id=>$('#'+id).disabled=locked||saving);
  $('#refreshDevices').disabled=locked||saving||deviceInventory().state==='running';

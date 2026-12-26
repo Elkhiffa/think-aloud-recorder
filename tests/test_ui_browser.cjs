@@ -43,7 +43,7 @@ const importedFiles = [
 ];
 const referenceVocabulary = { id: 'synthetic-reference', name: '示例交互术语.txt', words: ['交互入口', '确认反馈'] };
 const GAME_PAYLOAD_KEYS = ['name', 'game', 'window', 'vault', 'hotword_manual', 'game_hotword_files', 'expected_vocabulary_revision', 'confirmed_vault', 'playtest_of', 'playtest_target'];
-const GENERAL_PAYLOAD_KEYS = ['source', 'monitor', 'mic', 'preset', 'language', 'transcription_provider', 'record_inputs', 'general_hotword_files', 'expected_vocabulary_revision', 'library_root'];
+const GENERAL_PAYLOAD_KEYS = ['source', 'monitor', 'mic', 'preset', 'encoder', 'language', 'transcription_provider', 'record_inputs', 'general_hotword_files', 'expected_vocabulary_revision', 'library_root'];
 
 function snapshot(overrides = {}) {
   return {
@@ -672,6 +672,19 @@ async function homeChecks(context, origin) {
       await noHorizontalOverflow(page);
       for (const selector of ['#recordButton', '#liveClock', '#microphoneMonitor', '#livePrompt']) await assertInsideViewport(page, selector);
       await screen(page, 'home-recording-720x520');
+      // Path 1: the saved preference stays NVENC when this recording falls back.
+      for (const [encoder, label] of [['nvenc', '硬件编码 · NVENC'], ['x264', '本场已回退到软件编码']]) {
+        await page.evaluate(value => {
+          const s = window.__syntheticFixture.snapshot;
+          s.config.encoder = 'nvenc';
+          s.activity.encoder = value;
+        }, encoder);
+        await pollNow(page);
+        assert.equal(await page.locator('#homeStatus').innerText(), label);
+        await assertInsideViewport(page, '#homeStatus');
+        await assertInsideViewport(page, '#recordButton');
+      }
+      await page.evaluate(() => { window.__syntheticFixture.snapshot.config.encoder = 'x264'; });
       await page.locator('#recordButton').click(); assert.equal((await calls(page, 'stop_recording')).length, 1);
       assert.equal((await calls(page, 'start_recording')).length, startsBefore, 'the button stops while recording; it never starts');
     } finally {
@@ -764,7 +777,7 @@ async function settingsChecks(context, origin) {
     await screen(page, 'settings-game-720x520');
     await page.locator('#tabGeneral').click();
     assert.equal(await page.locator('#panelGeneral').isVisible(), true); assert.equal(await page.locator('#gameSubtabs').isVisible(), false);
-    for (const id of ['#mic', '#source', '#preset', '#recordInputs', '#providerTabs', '#language', '#hotwordFiles', '#libraryRoot', '#methodLink', '#updateGroup']) assert.equal(await page.locator(id).count(), 1, id);
+    for (const id of ['#mic', '#source', '#preset', '#encoder', '#recordInputs', '#providerTabs', '#language', '#hotwordFiles', '#libraryRoot', '#methodLink', '#updateGroup']) assert.equal(await page.locator(id).count(), 1, id);
     assert.equal(await page.locator('#updateGroup').isVisible(), true);
     await screen(page, 'settings-general-720x520');
     await closeSheet(page);
@@ -877,7 +890,7 @@ async function settingsChecks(context, origin) {
   });
   await pageCheck(page, 'settings selects share one style and keep native keyboard selection', async () => {
     await openSettings(page, 'general');
-    const styles = await page.locator('#mic,#source,#preset,#language,#updateChannel').evaluateAll(nodes => nodes.map(node => { const s = getComputedStyle(node); return [s.paddingLeft, s.paddingRight, s.height, s.borderRadius, s.appearance, s.backgroundColor, s.color].join('|'); }));
+    const styles = await page.locator('#mic,#source,#preset,#encoder,#language,#updateChannel').evaluateAll(nodes => nodes.map(node => { const s = getComputedStyle(node); return [s.paddingLeft, s.paddingRight, s.height, s.borderRadius, s.appearance, s.backgroundColor, s.color].join('|'); }));
     assert.equal(new Set(styles).size, 1, JSON.stringify(styles));
     await page.locator('#language').focus(); await page.keyboard.press('ArrowDown');
     assert.equal(await page.locator('#language').inputValue(), 'en');
@@ -911,6 +924,8 @@ async function settingsChecks(context, origin) {
     assert.equal((await calls(page, 'save_general')).length, 0);
     assert.equal(await sheet(page).isVisible(), true, 'saving keeps the settings open');
     await page.locator('#tabGeneral').click();
+    assert.equal(await page.locator('#encoder').inputValue(), 'x264');
+    await page.locator('#encoder').selectOption('nvenc');
     await page.locator('#language').selectOption('en'); await page.locator('#cloudKey').fill('synthetic-new-key');
     await page.evaluate(() => { window.__syntheticFixture.saveFailure = '合成测试：保存失败。'; });
     await page.locator('#wizardNext').click();
@@ -922,6 +937,7 @@ async function settingsChecks(context, origin) {
     await page.waitForFunction(() => document.querySelector('#wizardCancel').textContent === '关闭');
     const general = (await calls(page, 'save_general')).at(-1);
     assert.deepEqual(Object.keys(general.args[0]).filter(key => !GENERAL_PAYLOAD_KEYS.includes(key)), [], JSON.stringify(general.args[0]));
+    assert.equal(general.args[0].encoder, 'nvenc');
     assert.equal(general.args[0].language, 'en'); assert.deepEqual(general.args[0].general_hotword_files.map(file => file.id), ['synthetic-reference']);
     const order = await page.evaluate(() => window.__syntheticFixture.calls.map(call => call.method).filter(name => ['save_general', 'save_cloud_key'].includes(name)));
     assert.deepEqual(order.slice(-2), ['save_general', 'save_cloud_key'], 'the key is saved only after the settings were saved');

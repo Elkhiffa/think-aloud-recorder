@@ -33,7 +33,7 @@ import secret_store
 import vocabulary_agent
 
 
-PUBLIC_KEYS = ('game', 'vault', 'preset', 'source', 'window', 'monitor', 'mic',
+PUBLIC_KEYS = ('game', 'vault', 'preset', 'encoder', 'source', 'window', 'monitor', 'mic',
                'language', 'hotwords', 'hotword_files', 'hotword_manual',
                'transcription_provider', 'record_inputs', 'playtest_of', 'playtest_target', 'configured')
 EDITABLE_KEYS = set(PUBLIC_KEYS) - {'configured'}
@@ -41,7 +41,7 @@ PRESET_KEYS = ('preset', 'source', 'window', 'monitor', 'mic', 'language', 'hotw
                'hotword_files', 'hotword_manual', 'record_inputs')
 # Settings shared by every game. Each game keeps only its name, window, folder and its own vocabulary;
 # saving general settings writes these keys into every game so recording keeps reading one preset.
-GENERAL_KEYS = ('source', 'monitor', 'mic', 'preset', 'language', 'transcription_provider', 'record_inputs')
+GENERAL_KEYS = ('source', 'monitor', 'mic', 'preset', 'encoder', 'language', 'transcription_provider', 'record_inputs')
 SUSPECT_STATES = {'录制中', '启动中', '保存中'}
 READINESS_MAX_AGE = 15
 # The two analysis skills' install steps; the in-app usage guide links here.
@@ -361,6 +361,7 @@ class DesktopService:
         return result
 
     def _initialize_presets(self):
+        self._cfg.setdefault('encoder', 'x264')
         self._normalize_input_choice(self._cfg)
         self._normalize_hotword_config(self._cfg)
         migrated = 'presets' not in self._cfg
@@ -374,6 +375,7 @@ class DesktopService:
             # Games saved before 跑测验收 existed lack these keys; without them, switching back from a
             # playtest game would keep its values.
             value.setdefault('playtest_of', '')
+            value.setdefault('encoder', 'x264')
             value.setdefault('playtest_target', '')
             self._normalize_input_choice(value)
             self._normalize_hotword_config(value)
@@ -598,6 +600,7 @@ class DesktopService:
                 activity = dict(self._activity)
                 if self._active:
                     activity['active_id'] = self._active.meta['id']
+                    activity['encoder'] = self._active.meta.get('encoder')
                     activity['elapsed_seconds'] = max(0, time.time() - self._active.meta.get('started', time.time()))
                 else:
                     activity['elapsed_seconds'] = 0
@@ -1207,6 +1210,7 @@ class DesktopService:
             raise ValueError('操作记录选项必须为开启或关闭。')
         updated['vault'] = self._validate_vault(updated.get('vault'))
         for key, allowed in [('preset', recorder.PRESETS), ('source', ['游戏窗口', '整个显示器']),
+                             ('encoder', ['x264', 'nvenc']),
                              ('language', ['zh', 'en', 'ja', '']),
                              ('transcription_provider', ['later', 'local', 'qwen'])]:
             if updated.get(key) not in allowed:
