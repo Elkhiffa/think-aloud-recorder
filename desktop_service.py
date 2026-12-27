@@ -361,7 +361,7 @@ class DesktopService:
         return result
 
     def _initialize_presets(self):
-        self._cfg.setdefault('encoder', 'x264')
+        self._cfg.setdefault('encoder', 'nvenc')
         self._normalize_input_choice(self._cfg)
         self._normalize_hotword_config(self._cfg)
         migrated = 'presets' not in self._cfg
@@ -375,7 +375,7 @@ class DesktopService:
             # Games saved before 跑测验收 existed lack these keys; without them, switching back from a
             # playtest game would keep its values.
             value.setdefault('playtest_of', '')
-            value.setdefault('encoder', 'x264')
+            value.setdefault('encoder', 'nvenc')
             value.setdefault('playtest_target', '')
             self._normalize_input_choice(value)
             self._normalize_hotword_config(value)
@@ -2258,10 +2258,7 @@ class DesktopService:
             with self._lock:
                 self._guard()
                 session = self._session(id)
-                files = sorted(session.path.glob('*.mkv'))
-                if not files:
-                    raise ValueError('此场次尚未找到原始录像。')
-                file = self._contained_file(session, '原始录像.mkv' if (session.path / '原始录像.mkv').exists() else files[0].name)
+                file = self._contained_file(session, session.recording_path().name)
                 open_externally(file, os.startfile)
                 return ok({'requested': True})
         except Exception as error:

@@ -924,8 +924,8 @@ async function settingsChecks(context, origin) {
     assert.equal((await calls(page, 'save_general')).length, 0);
     assert.equal(await sheet(page).isVisible(), true, 'saving keeps the settings open');
     await page.locator('#tabGeneral').click();
-    assert.equal(await page.locator('#encoder').inputValue(), 'x264');
-    await page.locator('#encoder').selectOption('nvenc');
+    assert.equal(await page.locator('#encoder').inputValue(), 'nvenc');
+    await page.locator('#encoder').selectOption('x264');
     await page.locator('#language').selectOption('en'); await page.locator('#cloudKey').fill('synthetic-new-key');
     await page.evaluate(() => { window.__syntheticFixture.saveFailure = '合成测试：保存失败。'; });
     await page.locator('#wizardNext').click();
@@ -937,7 +937,7 @@ async function settingsChecks(context, origin) {
     await page.waitForFunction(() => document.querySelector('#wizardCancel').textContent === '关闭');
     const general = (await calls(page, 'save_general')).at(-1);
     assert.deepEqual(Object.keys(general.args[0]).filter(key => !GENERAL_PAYLOAD_KEYS.includes(key)), [], JSON.stringify(general.args[0]));
-    assert.equal(general.args[0].encoder, 'nvenc');
+    assert.equal(general.args[0].encoder, 'x264');
     assert.equal(general.args[0].language, 'en'); assert.deepEqual(general.args[0].general_hotword_files.map(file => file.id), ['synthetic-reference']);
     const order = await page.evaluate(() => window.__syntheticFixture.calls.map(call => call.method).filter(name => ['save_general', 'save_cloud_key'].includes(name)));
     assert.deepEqual(order.slice(-2), ['save_general', 'save_cloud_key'], 'the key is saved only after the settings were saved');

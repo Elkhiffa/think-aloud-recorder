@@ -4,7 +4,7 @@ from datetime import datetime
 import json, os, re, shutil, subprocess, time, uuid, zipfile, hashlib, math, base64
 import av
 from media_runtime import resolve_ffmpeg
-from portable_config import NVENC_ENCODER, NVENC_PROFILE
+from portable_config import NVENC_ENCODER, NVENC_PROFILE, SOFTWARE_PROFILE, RECORD_FORMAT
 import obsws_python as obs
 from obsws_python.error import OBSSDKRequestError
 import functools,msvcrt,threading
@@ -423,7 +423,7 @@ def shutdown_owned_obs(root):
                     if request=='get_replay_buffer_status' and error.code==604:continue
                     raise
                 if getattr(status,'output_active',None) is not False:return {'status':'output_active_or_unknown'}
-            if (connection.get_profile_list().current_profile_name not in ('Experience',NVENC_PROFILE)
+            if (connection.get_profile_list().current_profile_name not in ('Experience',SOFTWARE_PROFILE,NVENC_PROFILE)
                     or connection.get_scene_collection_list().current_scene_collection_name!='Experience'):
                 return {'status':'configuration_changed'}
             if not _stock_obs_environment(root,owned):return {'status':'custom_outputs_unverified'}
@@ -484,8 +484,8 @@ def _nvenc_supported():
 
 
 def _recording_profile(r,c):
-    if (c.get('encoder')=='nvenc' and _nvenc_supported()
-            and NVENC_PROFILE in r.get_profile_list().profiles):
+    if (c.get('encoder')=='nvenc' and NVENC_PROFILE in r.get_profile_list().profiles
+            and _nvenc_supported()):
         try:
             ensure_idle(r,NVENC_PROFILE)
             if r.get_profile_parameter('AdvOut','RecEncoder').parameter_value==NVENC_ENCODER:
@@ -493,7 +493,7 @@ def _recording_profile(r,c):
         except OBSSDKRequestError:
             # Path 1: OBS rejected the optional profile. Recheck idle before switching.
             pass
-    return 'Experience'
+    return SOFTWARE_PROFILE
 
 
 def add(r,name,kind,settings,enabled=True):
@@ -657,8 +657,10 @@ def fit_recording_source(r,item,preset):
     return dict(source_width=sw,source_height=sh,width=w,height=h)
 
 
-def configure_scene(r,c,test_file=None,mark=None,*,profile='Experience'):
+def configure_scene(r,c,test_file=None,mark=None,*,profile=SOFTWARE_PROFILE):
     ensure_idle(r,profile)
+    if r.get_profile_parameter('AdvOut','RecFormat2').parameter_value!=RECORD_FORMAT:
+        raise RuntimeError('OBS 未使用可恢复的混合 MP4 配置，已取消开始。')
     expected_encoder=NVENC_ENCODER if profile==NVENC_PROFILE else 'obs_x264'
     if r.get_profile_parameter('AdvOut','RecEncoder').parameter_value!=expected_encoder:
         raise RuntimeError('OBS 录制编码器与所选配置不符，已取消开始。')
@@ -1028,6 +1030,7 @@ class Session:
                 try:progress(stage)
                 except Exception:pass
         c=dict(c)
+        c.setdefault('encoder','nvenc')
         report('正在启动录像')
         with obs_connection() as r:
             _mark(mark,'obs_connect')
@@ -1041,7 +1044,7 @@ class Session:
             game=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',c['game']).strip(' .')[:60] or '自由探索'
             folder=vault/'场次'/f'{ident} {game}';folder.mkdir(parents=True)
             write(folder/'session.json',dict(id=ident,game=c['game'],created=datetime.now().astimezone().isoformat(),state='待开始',settings=session_settings(c),test=bool(test_file),**({'acceptance':True,'acceptance_target':c.get('playtest_target','')} if c.get('playtest_of') else {}),audio_layout={'track1':'游戏与口述混音，仅回放','track2':'独立口述，唯一转写输入','ffmpeg_map':'0:a:1'}))
-            s=cls(folder);s.update(state='启动中')
+            s=cls(folder);s.update(state='启动中',recording_format=RECORD_FORMAT)
             if isinstance(video_geometry,dict):s.update(video_geometry=video_geometry)
             try:
                 from input_capture import prepare_capture
@@ -1063,7 +1066,7 @@ class Session:
                     # be retried. Never restart on a lost reply or mid-session.
                     if (profile!=NVENC_PROFILE or error.req_name!='StartRecord'
                             or error.code==500 or r.get_record_status().output_active is not False
-                            or any(folder.glob('*.mkv'))):
+                            or any(folder.glob('*.mp4')) or any(folder.glob('*.mkv'))):
                         raise
                     report('硬件编码未启动，正在改用软件编码')
                     window=c.get('window')
@@ -1072,7 +1075,7 @@ class Session:
                     if window!=c.get('window'):
                         raise RuntimeError('切换编码时游戏窗口已变化，请重新开始录制。')
                     if isinstance(geometry,dict):s.update(video_geometry=geometry)
-                    start_output('Experience')
+                    start_output(SOFTWARE_PROFILE)
                 for _ in range(100):
                     before=time.perf_counter()
                     state=r.get_record_status()
@@ -1146,12 +1149,31 @@ class Session:
             _mark(mark,'inputs_removed')
             self.prepare_video()
             _mark(mark,'prepare_video')
+    @property
+    def raw_name(self):
+        # A legacy playback MP4 lacks the isolated microphone track. Only
+        # sessions explicitly marked before StartRecord own a dual-track MP4.
+        return '录像.mp4' if self.meta.get('recording_format')==RECORD_FORMAT else '原始录像.mkv'
+
+    def recording_path(self):
+        raw=self.path/self.raw_name
+        if raw.exists():return raw
+        files=sorted((p for p in self.path.glob('*'+raw.suffix) if not p.name.endswith('.pending.mp4')),
+                     key=lambda p:p.stat().st_mtime)
+        if not files:raise RuntimeError('尚未找到录像；如果 OBS 仍在录制，请先结束。')
+        if raw.suffix=='.mp4':
+            # After a crash there may be no StopRecord acknowledgement. Never
+            # promote an unrelated MP4 or choose between multiple recordings.
+            name=self.meta.get('recording_file')
+            if len(files)!=1 or (name and files[0].name!=name):
+                raise RuntimeError('无法唯一确认 OBS 原始 MP4，请检查场次文件夹。')
+        return files[-1]
+
     def adopt_recording(self):
-        raw=self.path/'原始录像.mkv'
+        raw=self.path/self.raw_name
+        data=None
         if not raw.exists():
-            files=sorted(self.path.glob('*.mkv'),key=lambda p:p.stat().st_mtime)
-            if not files:raise RuntimeError('尚未找到录像；如果 OBS 仍在录制，请先结束。')
-            src=files[-1]
+            src=self.recording_path()
             # The stop response completes finalization; additionally require stable size.
             size=-1
             for _ in range(30):
@@ -1159,13 +1181,19 @@ class Session:
                 if new==size and new>0:break
                 size=new;time.sleep(1)
             else:raise RuntimeError('录像仍在写入，稍后重试。')
+            if raw.suffix=='.mp4':
+                # The canonical MP4 is immediately visible to review and analysis.
+                # An interrupted recording may not contain even one whole fragment.
+                data=probe(src)
+                if data['audio']!=2 or data['video']!=1 or data['duration']<=0:
+                    raise RuntimeError('双音轨 MP4 未完整写入，已保留原文件。')
             for _ in range(60):
                 try:src.rename(raw);break
                 except PermissionError:time.sleep(0.5)
             else:raise RuntimeError('录像文件仍被占用，请稍后恢复整理。')
-        data=probe(raw)
+        if data is None:data=probe(raw)
         source=raw
-        if data['duration']<=0 and data['audio']>=2 and data['video']==1:
+        if raw.suffix=='.mkv' and data['duration']<=0 and data['audio']>=2 and data['video']==1:
             # Interrupted MKV may lack final duration metadata. Never rewrite the source.
             recovered=self.path/'恢复录像.mkv'
             run(['-i',raw,'-map','0','-c','copy',recovered],self.path/'处理日志.txt')
@@ -1174,11 +1202,13 @@ class Session:
         self.update(state='待整理',media=data,processing_source=source.name)
     def prepare_video(self,progress=lambda text:None):
         p=self.path;duration=self.meta['media']['duration'];video=p/'录像.mp4'
-        # Published playback media is immutable during retranscription, including
-        # while a native viewer holds it open. Only the first remux publishes it.
+        # New recordings already are the playback file. Only legacy MKV
+        # sessions need a first remux, never a rewrite during retranscription.
         if video.is_file():
             info=probe(video)
         else:
+            if self.raw_name=='录像.mp4':
+                raise RuntimeError('未找到双音轨录像，请恢复原始 MP4 后重试。')
             progress('生成可回看的 MP4，保留原始 MKV…')
             self.update(step='生成回看录像')
             source=p/self.meta.get('processing_source','原始录像.mkv')
@@ -1309,7 +1339,9 @@ class Session:
             (p/'录像.srt').write_text('\n\n'.join(f'{i+1}\n{stamp(s["start"])} --> {stamp(s["end"])}\n{s["text"].strip()}' for i,s in enumerate(all_segments))+'\n',encoding='utf-8')
             speaker_note='说话人编号仅适用于本次转写。记录者自动推荐保存在录像.whisper.json 的 speaker_analysis；手动选择保存在 session.json 的 recorder_speaker，且只对匹配的 transcript_id 生效。\n\n' if speaker_analysis['speakers'] else ''
             (p/'逐字稿.md').write_text('# 口述逐字稿\n\n机器转写未经校对；原话、改口与疑问不转成设计结论。音频是最终依据。\n\n'+speaker_note+(warning+'\n\n' if warning else '')+ '\n\n'.join(f'[{stamp(s["start"])}](录像.mp4#t={s["start"]}) '+(f'【说话人 {s["speaker_id"]}】' if 'speaker_id' in s else '')+s['text'] for s in all_segments),encoding='utf-8')
-            (p/'场次说明.md').write_text(f'# {self.meta["game"]}\n\n场次 ID：`{self.meta["id"]}`\n\n开始：{self.meta["created"]}\n\n录像时长：{stamp(duration)}\n\n[同步回看](录像.mp4) · [[逐字稿]] · [[复盘]]\n\n引用格式：`{self.meta["id"]} @ 00:12:03.200–00:12:18.500`\n\n原始录像.mkv：音轨1 游戏与口述混音；音轨2 独立口述。\n\n口述.flac 保留录制时间位置；录像.mp4 保留画面与混音，无重编码。\n\n自动逐字稿可能漏字、误识别和不精确分句，请结合原声校对。\n',encoding='utf-8')
+            video_note=('回看直接使用原片，分享录像.mp4 会包含独立口述音轨。' if self.raw_name=='录像.mp4'
+                        else '录像.mp4 保留画面与混音，无重编码。')
+            (p/'场次说明.md').write_text(f'# {self.meta["game"]}\n\n场次 ID：`{self.meta["id"]}`\n\n开始：{self.meta["created"]}\n\n录像时长：{stamp(duration)}\n\n[同步回看](录像.mp4) · [[逐字稿]] · [[复盘]]\n\n引用格式：`{self.meta["id"]} @ 00:12:03.200–00:12:18.500`\n\n{self.raw_name}：音轨1 游戏与口述混音；音轨2 独立口述。\n\n口述.flac 保留录制时间位置。{video_note}\n\n自动逐字稿可能漏字、误识别和不精确分句，请结合原声校对。\n',encoding='utf-8')
             if not (p/'复盘.md').exists():(p/'复盘.md').write_text('# 复盘\n\n## 回看记录\n\n## Insight\n\n## 待验证\n\n',encoding='utf-8')
             warning=warning or ('未识别出语音，请检查原声。' if not all_segments else '')
             self.update(state='可回看',transcription_state='ready',segments=len(all_segments),completed=datetime.now().astimezone().isoformat(),warning=warning,step='生成回看页',review_page_warning=None)

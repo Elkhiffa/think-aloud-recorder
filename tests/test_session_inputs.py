@@ -379,6 +379,49 @@ class SessionInputTests(unittest.TestCase):
         self.assertEqual(data['state'], 'interrupted')
         self.assertEqual((data['gaps'][0]['start'], data['gaps'][0]['end']), (2, 5))
 
+    def test_hybrid_recovery_reuses_original(self):
+        """触发路径：操作系统 → 录制中断 → 恢复整理 → 没有停止回执 → 找不到双轨原片或重复封装。"""
+        session = self.session(recording_format='hybrid_mp4')
+        original = session.path / 'obs.mp4'
+        original.write_bytes(b'synthetic fragments')
+        video = session.path / '录像.mp4'
+        with patch.object(recorder, 'probe', return_value=dict(duration=4, audio=2, video=1)), \
+             patch.object(recorder.time, 'sleep'), patch.object(recorder, 'run') as run:
+            session.adopt_recording()
+            session.prepare_video()
+            session.adopt_recording()
+        run.assert_not_called()
+        self.assertEqual(session.meta['processing_source'], video.name)
+        self.assertEqual(session.recording_path(), video)
+        self.assertEqual(video.read_bytes(), b'synthetic fragments')
+        self.assertEqual(list(session.path.glob('*.mp4')), [video])
+
+    def test_incomplete_hybrid_is_not_published(self):
+        """触发路径：操作系统 → 录制刚开始就中断 → 恢复整理 → 没有完整双轨 → 回看入口误报可用。"""
+        session = self.session(recording_format='hybrid_mp4')
+        original = session.path / 'obs.mp4'
+        original.write_bytes(b'synthetic incomplete')
+        with patch.object(recorder, 'probe', return_value=dict(duration=1, audio=1, video=1)), \
+             patch.object(recorder.time, 'sleep'), self.assertRaises(RuntimeError):
+            session.adopt_recording()
+        self.assertFalse((session.path / '录像.mp4').exists())
+        self.assertTrue(original.exists())
+
+    def test_legacy_mkv_is_still_original(self):
+        """触发路径：旧版本 → 重新转写 → MKV 和回看 MP4 共存 → 选错音轨 → 无法提取独立口述。"""
+        session = self.session()
+        raw = session.path / '原始录像.mkv'
+        raw.write_bytes(b'synthetic dual track')
+        video = session.path / '录像.mp4'
+        video.write_bytes(b'synthetic mix')
+        with patch.object(recorder, 'probe', return_value=dict(duration=4, audio=2, video=1)), \
+             patch.object(recorder, 'run') as run:
+            session.adopt_recording()
+            session.prepare_video()
+        run.assert_not_called()
+        self.assertEqual(session.meta['processing_source'], raw.name)
+        self.assertEqual(video.read_bytes(), b'synthetic mix')
+
     def test_video_finalization_marks_uncaptured_tail_without_overwriting_intervals(self):
         session = self.session(media={'duration': 12})
         (session.path / '录像.mp4').write_bytes(b'synthetic published media')

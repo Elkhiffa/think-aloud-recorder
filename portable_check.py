@@ -134,7 +134,7 @@ def main():
                     time.sleep(min(probe(args.sample)['duration'] + 1, 30))
                     session.stop()
                     recording = False
-                checks['raw'] = probe(session.path / '原始录像.mkv')
+                checks['raw'] = probe(session.recording_path())
                 assert checks['raw']['audio'] == 2
                 process_isolated(session)
                 assert session.meta['state'] == '可回看'

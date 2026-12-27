@@ -249,6 +249,7 @@
   function inputHighlight(item,time){if(!item||time<item.start)return 0;return time<item.end?1:Math.max(0,1-(time-item.end)/2)*.7;}
   if(typeof module==='object'&&module.exports){module.exports={formatTime,activeSegment,splitBounds,sourceFit,videoFrame,videoPlacement,inputChannel,axisDirection,compactGaps,gapVisualBands,normalizeInputs,filterInputScope,windowStateAt,windowStateBands,inputBackgroundMask,startupPreparation,initialReviewTime,inputLabel,inputVisualBands,inputSampleAt,packInputIntervals,intervalIndex,intervalsInRange,meaningfulDevice,recentInputs,anchoredZoom,timelinePointerTime,timelineGesture,isLongPress,playheadDirection,visibleLabelTop,inputHighlight};return;}
   const data=JSON.parse(document.getElementById('review-data').textContent);
+  if(data.video_includes_mic_track)document.querySelector('[data-copy="video"]').textContent='复制视频路径（含独立口述）';
   const $=id=>document.getElementById(id),video=$('video'),lines=$('lines'),Findings=root.ThinkAloudFindings;
   let segments=Array.isArray(data.segments)?data.segments:[],nodes=[],inputUI=null;
   let previewInputOffset=null;

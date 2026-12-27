@@ -30,16 +30,16 @@ class SettingsSplitTests(unittest.TestCase):
     wait = base.DesktopServiceTests.wait
 
     def test_encoder_preference(self):
-        """触发路径：用户 → 通用设置 → 选硬件编码 → 切换游戏 → 偏好丢失或改掉画质。"""
+        """触发路径：用户 → 通用设置 → 手动选软件编码 → 切换游戏 → 偏好被硬件默认值覆盖。"""
         first, second = self.make_games()
-        self.assertEqual(self.service._public_config()['encoder'], 'x264')
-        self.assertTrue(self.service.save_general({'encoder': 'nvenc'})['ok'])
+        self.assertEqual(self.service._public_config()['encoder'], 'nvenc')
+        self.assertTrue(self.service.save_general({'encoder': 'x264'})['ok'])
         for ident in (first, second):
             self.assertTrue(self.service.select_preset(ident)['ok'])
-            self.assertEqual(self.service._public_config()['encoder'], 'nvenc')
+            self.assertEqual(self.service._public_config()['encoder'], 'x264')
         self.assertFalse(self.service.save_general({'encoder': 'unknown'})['ok'])
-        self.assertTrue(self.service.save_general({'encoder': 'x264'})['ok'])
-        self.assertEqual(self.service._public_config()['encoder'], 'x264')
+        self.assertTrue(self.service.save_general({'encoder': 'nvenc'})['ok'])
+        self.assertEqual(self.service._public_config()['encoder'], 'nvenc')
 
     def make_games(self):
         first = self.service.save_preset({'name': '燕云十六声', 'game_hotword_files': [vocabulary('yanyun', '奇术')]})

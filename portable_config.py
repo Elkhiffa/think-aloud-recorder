@@ -47,18 +47,20 @@ def _free_port():
         return sock.getsockname()[1]
 
 
-NVENC_PROFILE = 'ExperienceNVENC'
+SOFTWARE_PROFILE = 'ExperienceMP4'
+NVENC_PROFILE = 'ExperienceNVENCMP4'
 NVENC_ENCODER = 'obs_nvenc_h264_tex'
+RECORD_FORMAT = 'hybrid_mp4'
 
 
-def _recording_profile(root, name, encoder, settings):
+def _recording_profile(root, name, encoder, settings, container='mkv'):
     profile = root / 'tools/obs/config/obs-studio/basic/profiles' / name
     _write(profile / 'recordEncoder.json', settings)
     (profile / 'basic.ini').write_text(
         f'[General]\nName={name}\n\n[Video]\nBaseCX=1920\nBaseCY=1080\n'
         'OutputCX=1920\nOutputCY=1080\nFPSType=0\nFPSCommon=30\n\n'
         '[Output]\nMode=Advanced\nFilenameFormatting=%CCYY-%MM-%DD_%hh-%mm-%ss\n\n'
-        f'[AdvOut]\nRecType=Standard\nRecFormat2=mkv\nRecEncoder={encoder}\nRecTracks=3\n'
+        f'[AdvOut]\nRecType=Standard\nRecFormat2={container}\nRecEncoder={encoder}\nRecTracks=3\n'
         'RecAudioEncoder=ffmpeg_aac\nTrack1Bitrate=192\nTrack2Bitrate=160\n'
         'RecFilePath=' + str(root / 'staging') + '\n\n'
         '[Audio]\nSampleRate=48000\nChannelSetup=Stereo\n', encoding='utf-8')
@@ -133,13 +135,16 @@ def initialize(root, identity=None):
                 time.sleep(.1)
         try:
             _initialize_locked(root, identity or machine_identity())
-            # Upgrades retain Experience and the existing WebSocket connection.
-            # OBS enumerates profiles at startup, before a user can change settings.
-            profile = root / 'tools/obs/config/obs-studio/basic/profiles' / NVENC_PROFILE
-            if not (profile / 'basic.ini').exists():
-                _recording_profile(root, NVENC_PROFILE, NVENC_ENCODER, {
-                    'rate_control': 'CQP', 'cqp': 23, 'profile': 'high',
-                })
+            # OBS selects its muxer when loading the profile. Changing RecFormat2
+            # live can produce ordinary MP4 without recoverable fragments.
+            profiles = root / 'tools/obs/config/obs-studio/basic/profiles'
+            for name, encoder, options in (
+                (SOFTWARE_PROFILE, 'obs_x264', dict(rate_control='CRF', crf=20, preset='veryfast')),
+                (NVENC_PROFILE, NVENC_ENCODER, dict(rate_control='CQP', cqp=23)),
+            ):
+                if not (profiles / name / 'basic.ini').exists():
+                    _recording_profile(root, name, encoder, dict(options, profile='high', keyint_sec=2),
+                                       RECORD_FORMAT)
         finally:
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)

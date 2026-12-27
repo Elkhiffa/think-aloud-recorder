@@ -340,14 +340,14 @@ test('actual settings save stores only the edited tab, then polls fresh state be
   assert.equal(f.elements.get('sheetMessage').textContent,'');assert.equal(f.elements.get('wizardNext').classList.contains('hidden'),true);
   assert.equal(f.elements.get('recordButton').disabled,true);
   openGeneral(f);const language=f.elements.get('language');language.value='en';language.listeners.change();
-  const encoder=f.elements.get('encoder');assert.equal(encoder.value,'x264');
-  encoder.value='nvenc';encoder.listeners.change();
+  const encoder=f.elements.get('encoder');assert.equal(encoder.value,'nvenc');
+  encoder.value='x264';encoder.listeners.change();
   before=f.calls.length;f.elements.get('wizardNext').onclick();await settle();
   calls=f.calls.slice(before);assert.equal(calls[0].name,'save_general');assert.equal(calls[0].args.length,1);
   assert.deepEqual(Object.keys(calls[0].args[0]).filter(key=>![...GENERAL_KEYS,'general_hotword_files','expected_vocabulary_revision','library_root'].includes(key)),[],'a shared save carries no game fields');
   assert.equal(calls[0].args[0].language,'en');assert.equal(calls.at(-1).name,'get_state');
   assert.equal(f.run('store.saved.language'),'en');assert.equal(f.run('store.saved.game'),'Edited preset');
-  assert.equal(f.run('store.saved.encoder'),'nvenc');
+  assert.equal(f.run('store.saved.encoder'),'x264');
   assert.equal(f.calls.some(call=>call.name==='start_recording'),false);
 });
 

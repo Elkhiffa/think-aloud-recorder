@@ -238,6 +238,7 @@ def review_payload(folder, meta, segments, *, desktop=False):
                 created=str(meta.get('created', '')), test=bool(meta.get('test')),
                 vault_path=str(Path(folder).resolve().parent.parent) if desktop else '../..',
                 inputs=read_inputs(), video_display=video_display_payload(folder),
+                video_includes_mic_track=meta.get('recording_format')=='hybrid_mp4',
                 preprocessing=preprocessing,
                 transcription={'state': transcription_state, 'error': transcription_error},
                 segments=clean, speakers=speaker_payload(folder,meta,clean), narration=narration, desktop=desktop,

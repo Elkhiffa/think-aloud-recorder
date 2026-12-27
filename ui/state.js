@@ -36,7 +36,7 @@
       backupPath:text(raw.backup_path),recoveryPath:text(raw.recovery_path)};
   }
   function defaults(vault='') {
-    return {game:'',vault,preset:'均衡 1080p30',encoder:'x264',source:'游戏窗口',window:'',monitor:'',mic:'',language:'zh',hotwords:'',hotword_files:[],hotword_manual:'',transcription_provider:'local',record_inputs:false,playtest_of:'',playtest_target:''};
+    return {game:'',vault,preset:'均衡 1080p30',encoder:'nvenc',source:'游戏窗口',window:'',monitor:'',mic:'',language:'zh',hotwords:'',hotword_files:[],hotword_manual:'',transcription_provider:'local',record_inputs:false,playtest_of:'',playtest_target:''};
   }
   class State {
     constructor() { this.snapshot=null;this.connected=false;this.draft=null;this.editingId=null;this.step=1;this.requestPending=false;this.confirmedVault=''; }
