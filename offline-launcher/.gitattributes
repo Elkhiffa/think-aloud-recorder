@@ -1,0 +1,4 @@
+# The offline launcher verifies the original helper bytes, including line endings.
+prepare.py text eol=lf
+CompanyStart.cs text eol=lf
+.gitattributes text eol=lf
