@@ -173,15 +173,58 @@ def video_clock_endpoint(path):
             raise ValueError('unsupported video presentation clock')
         return end,1/rate
 
-def microphone_is_silent(path):
-    """Only digital zero counts as silence; quiet speech must still be transcribed."""
-    samples=0
+def microphone_is_silent(path, *, ranges):
+    """Inspect the extracted 16 kHz mono FLAC. Only digital zero skips transcription."""
+    import numpy as np
+    from microphone_monitor import NO_SIGNAL_DB, NO_SIGNAL_SECONDS
+    unit = 1600  # 100 ms. Keep partial blocks across FLAC frames.
+    samples, quiet_start, silent = 0, None, True
+    frames = []
+
+    def batch(final=False):
+        nonlocal samples, quiet_start, silent
+        data = np.concatenate(frames)
+        frames.clear()
+        if silent and data.any():
+            silent = False
+        size = len(data) if final else len(data) // unit * unit
+        if size < len(data):
+            frames.append(data[size:].copy())
+        if not size:
+            return
+        blocks = data[:size]
+        if size % unit:
+            blocks = np.pad(blocks, (0, unit - size % unit))
+        blocks = blocks.reshape(-1, unit)
+        # Compare both signed bounds, so e.g. -32768 cannot overflow abs(int16).
+        limit = 2 ** (8 * data.itemsize - 1) * 10 ** (NO_SIGNAL_DB / 20)
+        low = (blocks.max(axis=1) < limit) & (blocks.min(axis=1) > -limit)
+        for index, value in enumerate(low):
+            pos = samples + index * unit
+            if value and quiet_start is None:
+                quiet_start = pos
+            elif not value and quiet_start is not None:
+                finish(pos)
+        samples += size
+
+    def finish(end):
+        nonlocal quiet_start
+        if end - quiet_start >= NO_SIGNAL_SECONDS * 16000:
+            ranges.append(dict(start=quiet_start / 16000, end=round(end / 16000, 1)))
+        quiet_start = None
+
     with av.open(str(path)) as audio:
         for frame in audio.decode(audio=0):
-            samples+=frame.samples
-            if frame.to_ndarray().any():return False
-    if not samples:raise RuntimeError('独立口述音轨没有有效采样，原始录像已保留。')
-    return True
+            frames.append(frame.to_ndarray()[0])
+            if len(frames) >= 128:
+                batch()
+        if frames:
+            batch(final=True)
+    if not samples:
+        raise RuntimeError('独立口述音轨没有有效采样，原始录像已保留。')
+    if quiet_start is not None:
+        finish(samples)
+    return silent
 def wait_obs_ready(r,timeout=45,progress=lambda s:None,*,continue_if=None):
     """A websocket handshake can finish before OBS loads its scene collection."""
     deadline=time.monotonic()+timeout
@@ -847,13 +890,20 @@ class Session:
         self._input_clock_continuous=False
         self._microphone_monitor=None
         self._microphone_levels=None
+        self._mic_stop_at=None
+    def _levels(self):
+        if self._microphone_levels is None:
+            from microphone_monitor import MicrophoneLevels
+            self._microphone_levels=MicrophoneLevels('测试素材' if self.meta.get('test') else '口述')
+        return self._microphone_levels
+    def set_microphone_alert(self,callback):
+        self._levels().on_loss=callback
     def ensure_microphone_monitor(self,request):
-        from microphone_monitor import MicrophoneMonitor, MicrophoneLevels
+        from microphone_monitor import MicrophoneMonitor
         if self._microphone_monitor is not None and self._microphone_monitor.healthy():return
         self.close_microphone_monitor()
-        source='测试素材' if self.meta.get('test') else '口述'
-        if self._microphone_levels is None:self._microphone_levels=MicrophoneLevels(source)
-        try:self._microphone_monitor=MicrophoneMonitor(request,source,levels=self._microphone_levels)
+        levels=self._levels()
+        try:self._microphone_monitor=MicrophoneMonitor(request,levels.source,levels=levels)
         except Exception:pass  # Optional feedback must never stop or fail a recording.
     def microphone_state(self):
         monitor=self._microphone_monitor
@@ -1118,15 +1168,23 @@ class Session:
             status=r.get_record_status()
             after=time.perf_counter()
             self.observe_input_clock(status,before,after)
-            try:self._video_seconds=self.output_seconds(status)
+            watch = {}
+            try:
+                self._video_seconds=self.output_seconds(status)
+                if self._microphone_levels is not None and self.meta.get('narration') is not False:
+                    spans = self._microphone_levels.recording_ranges(self._video_seconds)
+                    if spans:
+                        watch['mic_watch'] = spans
             except RuntimeError:pass
             # Stop listeners before a stop request can block or lose acknowledgement.
             self.finish_inputs(self._video_seconds)
             _mark(mark,'inputs_finished')
             if status.output_active:
-                self.update(state='保存中')
+                self.update(state='保存中', **watch)
                 # Native listener shutdown and sidecar flush may take seconds.
                 # Take this boundary immediately before the actual request.
+                if self._microphone_levels is not None and self.meta.get('narration') is not False:
+                    self._mic_stop_at=self._microphone_levels.clock()
                 stop_before=time.perf_counter()
                 try:
                     output=Path(r.stop_record().output_path)
@@ -1140,7 +1198,9 @@ class Session:
                     if self._input_clock_events is not None:
                         self._input_stop_boundary=self._input_clock_events.boundary(stop_before)
                 finally:self.close_input_clock_events()
-            else:self.close_input_clock_events()
+            else:
+                self.close_input_clock_events()
+                if watch:self.update(**watch)
             _mark(mark,'clock_events_closed')
             self.adopt_recording()
             _mark(mark,'adopt_recording')
@@ -1199,7 +1259,15 @@ class Session:
             run(['-i',raw,'-map','0','-c','copy',recovered],self.path/'处理日志.txt')
             data=probe(recovered);source=recovered
         if data['audio']<2 or data['video']!=1 or data['duration']<=0:raise RuntimeError('录像缺少画面或独立口述音轨，已保留原文件。')
-        self.update(state='待整理',media=data,processing_source=source.name)
+        watch = {}
+        if self._mic_stop_at is not None:
+            # OBS output_duration can lag behind the saved file by over a second on x264.
+            # Re-anchor at the actual stop request, not the later stop acknowledgement.
+            spans = self._microphone_levels.recording_ranges(data['duration'], at=self._mic_stop_at)
+            if spans:
+                watch['mic_watch'] = spans
+            self._mic_stop_at = None
+        self.update(state='待整理',media=data,processing_source=source.name,**watch)
     def prepare_video(self,progress=lambda text:None):
         p=self.path;duration=self.meta['media']['duration'];video=p/'录像.mp4'
         # New recordings already are the playback file. Only legacy MKV
@@ -1286,9 +1354,10 @@ class Session:
             chunks=p/'转写原始'/fingerprint;chunks.mkdir(parents=True,exist_ok=True);all_segments=[]
             write(chunks/'配置.json',identity)
             self.update(transcription=options,transcription_cache=chunks.relative_to(p).as_posix())
-            silent_microphone=microphone_is_silent(p/'口述.flac')
+            quiet_ranges=[]
+            silent_microphone=microphone_is_silent(p/'口述.flac', ranges=quiet_ranges)
             warning='麦克风音轨全程静音，录像可以回看，但没有口述文字。请检查麦克风静音键，并在首次设置中选择正确的麦克风。' if silent_microphone else ''
-            audio_check={'digital_silence':silent_microphone,'transcription_skipped':silent_microphone}
+            audio_check={'digital_silence':silent_microphone,'transcription_skipped':silent_microphone,'quiet_ranges':quiet_ranges}
             write(chunks/'口述音轨检查.json',audio_check)
             self.update(audio_check=audio_check)
             if silent_microphone:

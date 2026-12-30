@@ -5,8 +5,8 @@
   else root.RecorderState = exported;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
-  const FIELDS = ['game','vault','preset','encoder','source','window','monitor','mic','language','hotwords','hotword_files','hotword_manual','transcription_provider','record_inputs','playtest_of','playtest_target'];
-  const GENERAL_KEYS = ['source','monitor','mic','preset','encoder','language','transcription_provider','record_inputs'];
+  const FIELDS = ['game','vault','preset','encoder','source','window','monitor','mic','language','hotwords','hotword_files','hotword_manual','transcription_provider','record_inputs','mic_alert','video_insertion','playtest_of','playtest_target'];
+  const GENERAL_KEYS = ['source','monitor','mic','preset','encoder','language','transcription_provider','record_inputs','mic_alert','video_insertion'];
   const clone = value => JSON.parse(JSON.stringify(value));
   const splitWords = text => String(text||'').replace(/^\uFEFF/,'').split(/[,，;；、\r\n]+/).map(word=>word.normalize('NFC').trim()).filter(Boolean);
   const vocabularyWords = draft => [...new Set([...(draft?.hotword_files||[]).flatMap(file=>file.words||[]),...splitWords(draft?.hotword_manual)].map(word=>word.normalize('NFC').trim()).filter(Boolean))];
@@ -36,7 +36,7 @@
       backupPath:text(raw.backup_path),recoveryPath:text(raw.recovery_path)};
   }
   function defaults(vault='') {
-    return {game:'',vault,preset:'均衡 1080p30',encoder:'nvenc',source:'游戏窗口',window:'',monitor:'',mic:'',language:'zh',hotwords:'',hotword_files:[],hotword_manual:'',transcription_provider:'local',record_inputs:false,playtest_of:'',playtest_target:''};
+    return {game:'',vault,preset:'均衡 1080p30',encoder:'nvenc',source:'游戏窗口',window:'',monitor:'',mic:'',language:'zh',hotwords:'',hotword_files:[],hotword_manual:'',transcription_provider:'local',record_inputs:false,mic_alert:'sound',video_insertion:'auto',playtest_of:'',playtest_target:''};
   }
   class State {
     constructor() { this.snapshot=null;this.connected=false;this.draft=null;this.editingId=null;this.step=1;this.requestPending=false;this.confirmedVault=''; }

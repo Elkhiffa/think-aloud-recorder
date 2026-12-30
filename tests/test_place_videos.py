@@ -162,6 +162,65 @@ class PlaceAllTests(unittest.TestCase):
             with self.assertRaises(place.Unavailable):
                 drop(dict(row=1, col=1, name='操作记录录屏01.mp4'), True)
 
+    def test_manual_preference_creates_a_readable_list_without_launching_ego(self):
+        """触发路径：用户 → 通用设置里选手动 → 用随包 Python 从其他目录导出 → 按表顺序编号，仅提示未填的格，已有内容不能覆盖。"""
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            for name in ('agent_cli.py', 'portable.json', 'a.mp4', 'b.mp4', 'c.mp4'):
+                (app / name).write_bytes(b'x')
+            (app / 'config.json').write_text('{"video_insertion":"manual"}', encoding='utf-8')
+            videos = app / 'videos.json'
+            videos.write_text(json.dumps([dict(row=20, col=4, file=str(app / 'c.mp4')),
+                                          dict(row=3, col=4, file=str(app / 'a.mp4')),
+                                          dict(row=8, col=26, file=str(app / 'b.mp4'))]), encoding='utf-8')
+            cells = [card(3, 4, place.video_name(1)), dict(row=20, col=4, value='已有说明')]
+            out = io.StringIO()
+            argv = ['place_videos.py', str(videos), '--doc', 'd'*32, '--work', str(app/'work')]
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(sys, 'executable', str(app/'runtime/python.exe')), \
+                    mock.patch.object(place, 'read_cells', return_value=cells), mock.patch.object(place, 'ego_drop') as ego, redirect_stdout(out):
+                place.main()
+            ego.assert_not_called()
+            report = json.loads(out.getvalue())
+            text = Path(report['checklist']).read_text('utf-8-sig')
+            self.assertEqual([v['cell'] for v in report['placed']], ['E4'])
+            self.assertEqual([v['cell'] for v in report['skipped']], ['E21'])
+            self.assertEqual([v['cell'] for v in report['failed']], ['AA9'])
+            self.assertIn('AA9    ←    操作记录录屏02.mp4', text)
+            self.assertNotIn('操作记录录屏01', text)
+            self.assertNotIn('E21    ←', text)
+            self.assertNotIn(str(app), text)
+
+    def test_sheet_can_change_after_the_plan(self):
+        """触发路径：用户 → 生成私人草稿后手工补了一个格 → 自动插入开始前回读该格 → 跳过已有内容，保留其他空格。"""
+        items = jobs_named(2, 3)
+        sheet = FakeSheet({items[1]['name']: [(3, None)]})
+        sheet.cells.append(dict(row=2, col=5, value='已写入'))
+        skipped = []
+        placed, failed, stopped, stray = place.place_all(items,items,sheet.drop,sheet.read,sheet.wait,skipped=skipped)
+        self.assertEqual(skipped,[items[0]])
+        self.assertEqual(sheet.drops,[(items[1]['name'], True)])
+        self.assertEqual((len(placed),failed,stopped,stray),(1,[],None,[]))
+
+    def test_browser_error_stops_before_waiting_for_a_nonexistent_upload(self):
+        """触发路径：操作系统 → ego 已安装但未能进入表格 → 登录页不能接收文件，立即留清单，不空等多轮上传。"""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            drop = place.ego_drop('ego-browser','https://x',base,base/'place-round.mjs')
+            items = jobs_named(2, 3)
+            run = mock.Mock(returncode=1, stderr='private test data')
+            wait = mock.Mock()
+            with mock.patch.object(place.subprocess,'run',return_value=run) as invoke:
+                placed, failed, stopped, stray = place.place_all(items,items,drop,lambda:[],wait)
+            wait.assert_not_called()
+            invoke.assert_called_once()
+            self.assertEqual((placed,len(failed),stray),([],2,[]))
+            self.assertNotIn('private',stopped)
+            script, = base.glob('*.mjs')
+            body = script.read_text('utf-8')
+            self.assertIn('elementFromPoint', body)
+            self.assertNotIn('waitForTimeout', body)
+            self.assertNotIn('1600, 700', body)
+
     def test_without_ego_every_video_is_numbered_and_listed_for_the_user(self):
         """触发路径：2 → 在没装 ego 的 agent 里跑 place_videos.py → 找不到 ego-browser → 视频照样按编号存好，全部列为没放上、写明原因 → 否则用户不知道该拖哪个文件。"""
         with tempfile.TemporaryDirectory() as folder:
@@ -176,6 +235,9 @@ class PlaceAllTests(unittest.TestCase):
                     mock.patch.object(place.shutil, 'which', return_value=None), redirect_stdout(out):
                 place.main()
             report = json.loads(out.getvalue())
+            text = Path(report['checklist']).read_text('utf-8-sig')
+            self.assertIn('F3    ←    操作记录录屏01.mp4',text)
+            self.assertIn('F4    ←    操作记录录屏02.mp4',text)
             self.assertEqual(sorted(p.name for p in (base / 'work' / 'videos').iterdir()), ['操作记录录屏01.mp4', '操作记录录屏02.mp4'])
         self.assertEqual([(f['row'], f['name'], f['reason']) for f in report['failed']], [(3, '操作记录录屏01.mp4', '没有 ego 浏览器'), (4, '操作记录录屏02.mp4', '没有 ego 浏览器')])
         self.assertEqual((report['placed'], report['stopped'], report['stray']), ([], '没有 ego 浏览器', []))

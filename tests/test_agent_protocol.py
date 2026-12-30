@@ -461,6 +461,15 @@ class AgentProtocolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '已更新'):
                 agent.InputSummaryIndex(self.folder).query([[1, 2]])
 
+    def test_voice_gaps_visible_independently_of_words_and_input(self):
+        """触发路径：分析者 → 读取一段没有原话的经历 → 需要知道独立口述轨曾无声，并能继续检查画面和操作。"""
+        update_metadata(self.folder, dict(audio_check=dict(quiet_ranges=[dict(start=2,end=5)])))
+        result = agent.evidence(self.folder)
+        self.assertEqual(result['coverage']['mic_quiet_ranges'], [dict(start=2,end=5,source='track')])
+        self.assertEqual(agent.evidence(self.folder,8,10)['coverage']['mic_quiet_ranges'], [])
+        self.assertEqual(len(agent.evidence(self.folder,2,4)['inputs']['intervals']), 1)
+        self.assertEqual(result['transcript'][0]['text'], self.segments[0]['text'])
+
     def test_evidence_aligns_inputs_preserves_speaker_identity_and_original_text(self):
         value=agent.evidence(self.folder,2,4)
         self.assertEqual(value['inputs']['intervals'][0]['start'],3)

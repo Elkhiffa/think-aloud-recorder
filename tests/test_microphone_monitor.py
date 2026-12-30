@@ -58,6 +58,42 @@ class MicrophoneLevelsTests(unittest.TestCase):
         self.levels.on_input_audio_tracks_changed(NS(input_name='口述',input_audio_tracks={'2':True}))
         self.assertEqual(self.feed(.1)['quiet_seconds'],0)
 
+    def test_continuous_loss_and_recovery_remain_seekable(self):
+        """触发路径：用户 → 录制游戏时耳机中途断音，重新接好 → 停录后回看 → 只看最后一次音量会漏掉中间整段。"""
+        self.feed(.4)
+        for self.now in range(5, 35):
+            self.assertEqual(self.feed()['state'], 'quiet')
+        self.now = 35
+        self.assertEqual(self.feed()['no_signal_seconds'], 30)
+        self.assertEqual(self.levels.snapshot()['state'], 'silent')
+        self.now = 36
+        self.assertEqual(self.feed(.2)['state'], 'signal')
+        self.now = 40
+        self.assertEqual(self.levels.recording_ranges(42), [dict(start=7, end=37)])
+        for self.now in range(50, 82):
+            self.feed()
+        self.assertEqual(self.levels.recording_ranges(81), [dict(start=5, end=35), dict(start=50, end=81)])
+
+    def test_monitor_outage_does_not_invent_missing_audio(self):
+        """触发路径：操作系统 → OBS 音量事件暂停，或口述源暂时失联 → 回看 → 不能把两次短暂停顿合并成丢音。"""
+        for self.now in range(17):
+            self.feed()
+        for self.now in range(46, 65):
+            self.feed()
+        self.levels.on_input_volume_meters(NS(inputs=[]))
+        for self.now in range(65, 83):
+            self.feed()
+        self.assertNotIn('no_signal_seconds', self.levels.snapshot())
+        self.assertEqual(self.levels.recording_ranges(82), [])
+
+    def test_recording_mute_even_with_pre_mute_peak(self):
+        """触发路径：用户 → 录制时误按静音，OBS 还在送静音前的峰值 → 停录 → 静音时段仍能回查。"""
+        self.levels.on_input_mute_state_changed(NS(input_name='口述',input_muted=True))
+        for self.now in range(32):
+            self.feed(.5)
+        self.assertEqual(self.levels.snapshot()['state'], 'muted')
+        self.assertEqual(self.levels.recording_ranges(32), [dict(start=1, end=32)])
+
     def test_obs_mute_is_immediate_even_when_obs_reports_pre_mute_signal(self):
         self.feed(.5)
         self.levels.on_input_mute_state_changed(NS(input_name='口述', input_muted=True))
@@ -106,6 +142,51 @@ class MicrophoneLevelsTests(unittest.TestCase):
         self.assertEqual(self.levels.snapshot()['state'], 'connecting')
         self.now = 3
         self.assertEqual(self.levels.snapshot()['state'], 'unavailable')
+
+
+class RecordingCheckTests(unittest.TestCase):
+    def inspect(self, signal):
+        import wave
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'mic.wav'
+            with wave.open(str(path), 'wb') as audio:
+                audio.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+                audio.writeframes(signal)
+            spans = []
+            silent = recorder.microphone_is_silent(path, ranges=spans)
+            return silent, spans
+
+    def test_quiet_speech_still_reaches_transcription(self):
+        """触发路径：用户 → 整理录音很轻的场次 → 即使有三十秒低音量，只有全零音轨可以跳过转写。"""
+        self.assertEqual(self.inspect(bytes(62*16000)), (True, [dict(start=0, end=31)]))
+        self.assertEqual(self.inspect(bytes([1,0])*480000), (False, [dict(start=0, end=30)]))
+        self.assertEqual(self.inspect(bytes(959998)), (True, []))
+        self.assertEqual(self.inspect(bytes(500000)+bytes([0,128])+bytes(500000)), (False, []))
+
+    def test_middle_and_trailing_gaps_keep_video_positions(self):
+        """触发路径：用户 → 麦克风断开、恢复、再断开 → 整理后点时间跳转 → 两个区间都要保留，不能跟着逐字稿挤到一起。"""
+        tone = bytes([1,96])*16000
+        self.assertEqual(self.inspect(tone+bytes(32*32000)+tone+bytes(31*32000)),
+                         (False, [dict(start=1, end=33), dict(start=34, end=65)]))
+
+    def test_checked_track_replaces_approximate_ranges(self):
+        """触发路径：用户 → 停录即回看，后台转写随后完成 → 按录入文件校正或撤销预警，否则会把监测误差当成缺失。"""
+        from session_metadata import voice_notice
+        meta = dict(mic_watch=[dict(start=3,end=50)])
+        self.assertEqual(voice_notice(meta)['source'], 'meter')
+        meta['audio_check'] = dict(quiet_ranges=[])
+        self.assertIsNone(voice_notice(meta))
+        meta['audio_check']['quiet_ranges'] = [dict(start=4, end=42)]
+        self.assertEqual(voice_notice(meta), dict(source='track', ranges=[dict(start=4,end=42)]))
+        self.assertIsNone(voice_notice(dict(meta, narration=False)))
+
+    def test_incomplete_optional_metadata_preserves_older_sessions(self):
+        """触发路径：旧场次 → 打开记录列表 → 旧字段缺省、时段残缺或越界 → 录像仍可回看，不显示无效定位。"""
+        from session_metadata import voice_notice
+        self.assertIsNone(voice_notice({}))
+        meta = dict(media=dict(duration=40), mic_watch=[None, {}, dict(start='3',end=44),
+                dict(start=-1,end=2), dict(start=0,end=float('nan')),dict(start=3,end=55)])
+        self.assertEqual(voice_notice(meta), dict(source='meter', ranges=[dict(start=3,end=40)]))
 
 
 class MicrophoneConnectionTests(unittest.TestCase):

@@ -48,6 +48,15 @@ const server=http.createServer((req,res)=>{
    assert.equal(await page.locator('#recordButton').isEnabled(),true);
    assert.equal(await page.locator('#capturePanel').evaluate(el=>el.offsetHeight),height);
   }
+  // 触发路径：用户 → 录制中无声超过 30 秒 → 重新说话 → 看到恢复；无麦克风或断线不会被误报为静音。
+  await state('silent',{quiet_seconds:30,no_signal_seconds:30});
+  assert.match(await page.locator('#liveAlert').innerText(),/30 秒几乎无声/);
+  await state('signal',{level:.4,quiet_seconds:0,no_signal_seconds:0});
+  assert.match(await page.locator('#liveClock .live-sub').innerText(),/已收到麦克风声音/);
+  for(const v of ['none','unavailable']){
+   await state(v,{quiet_seconds:150});
+   assert.equal(await page.locator('#liveAlert').isVisible(),false);
+  }
   await state('silent',{quiet_seconds:121});await page.waitForFunction(()=>document.querySelector('#homeStatus').classList.contains('microphone-warning'));
   assert.equal(await page.locator('#homeStatus').textContent(),'','what is wrong is said once, on the right');
   assert.match(await page.locator('#liveAlert').innerText(),/没有收到麦克风声音/);assert.equal(await page.locator('#livePrompt').isVisible(),false,'what is wrong takes the place of the prompt');

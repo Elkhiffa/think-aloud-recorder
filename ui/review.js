@@ -578,6 +578,36 @@
   function filter(){const query=$('search').value.trim().toLocaleLowerCase();let count=0;nodes.forEach((node,i)=>{node.hidden=!segments[i].text.toLocaleLowerCase().includes(query);if(!node.hidden)count++;});$('lineCount').textContent=count+' 条';$('empty').hidden=count>0;$('empty').textContent=segments.length?'没有匹配的原话。':'没有识别出语音，可以继续查看录像。';}
   $('search').oninput=filter;buildTranscript();video.addEventListener('timeupdate',sync);
   // 定位 reuses this window for the next row of the sheet: the app calls this instead of opening another review.
+  let voiceSignature;
+  function updateVoiceNotice(){
+    const compact=stacked.matches,notice=data.voice_notice,signature=JSON.stringify([compact,notice]);
+    if(signature===voiceSignature)return;
+    voiceSignature=signature;
+    const box=$('voiceNotice'),ranges=notice?.ranges||[];
+    box.hidden=!ranges.length;
+    if(!ranges.length)return;
+    const approximate=notice.source==='meter',multiple=ranges.length>1;
+    // The stacked player can have less than 100px for the entire transcript.
+    const anchor=compact?$('follow'):$('preprocessingNotice');
+    if(box.nextElementSibling!==anchor)anchor.before(box);
+    const select=$('voiceTimes'),jump=$('voiceSeek');
+    const previous=select.selectedIndex;
+    const clock=t=>formatTime(t).replace(/^00:/,'');
+    const label=(approximate?'麦克风':'口述轨')+'几乎无声';
+    const period=span=>(approximate?'约 ':'')+clock(span.start)+' – '+clock(span.end);
+    select.replaceChildren();select.hidden=!multiple;
+    if(multiple)ranges.forEach((span,i)=>{
+      const option=document.createElement('option');
+      option.textContent=(compact?'无声':label)+' '+(i+1)+'/'+ranges.length+' · '+period(span);
+      select.append(option);
+    });
+    if(multiple&&previous>=0&&previous<ranges.length)select.selectedIndex=previous;
+    jump.textContent=multiple?'回看':compact?'无声 · '+period(ranges[0]):label+' · '+period(ranges[0])+'　回看';
+    jump.title=label+(multiple?'':' · '+period(ranges[0]))+'，从这段之前 1 秒开始回看';
+    jump.onclick=select.onchange=()=>root.reviewSeek(Math.max(0,ranges[multiple?select.selectedIndex:0].start-1));
+  }
+  stacked.addEventListener('change',updateVoiceNotice);
+  updateVoiceNotice();
   root.reviewSeek=time=>{initialPositionUsed=true;setFollow(true);if(video.readyState)seek(time);else pendingSeek=time;};
   video.addEventListener('loadedmetadata',()=>{
     ready=true;mediaError=null;status('');scheduleSplit();
@@ -696,8 +726,8 @@
     try{const next=await native('get_snapshot',snapshotRevision);if(!next)return;
       snapshotRevision=typeof next.revision==='string'?next.revision:null;
       if(next.unchanged===true)return;
-      for(const key of ['session_name','game','title','activity_details','transcription','inputs','vault_path','speakers','narration','preprocessing'])if(Object.hasOwn(next,key))data[key]=next[key];
-      updateTitle();const signature=JSON.stringify(next.segments);
+      for(const key of ['session_name','game','title','activity_details','transcription','inputs','vault_path','speakers','narration','preprocessing','voice_notice'])if(Object.hasOwn(next,key))data[key]=next[key];
+      updateTitle();updateVoiceNotice();const signature=JSON.stringify(next.segments);
       if(Array.isArray(next.segments)&&signature!==segmentSignature){segments=next.segments;data.segments=segments;segmentSignature=signature;buildTranscript();}
       renderSpeakerSummary();syncCurrentQuote();inputUI.update();
     }catch(error){$('timelineState').title='暂时无法更新回看状态：'+error.message;}

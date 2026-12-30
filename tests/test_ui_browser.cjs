@@ -43,7 +43,7 @@ const importedFiles = [
 ];
 const referenceVocabulary = { id: 'synthetic-reference', name: '示例交互术语.txt', words: ['交互入口', '确认反馈'] };
 const GAME_PAYLOAD_KEYS = ['name', 'game', 'window', 'vault', 'hotword_manual', 'game_hotword_files', 'expected_vocabulary_revision', 'confirmed_vault', 'playtest_of', 'playtest_target'];
-const GENERAL_PAYLOAD_KEYS = ['source', 'monitor', 'mic', 'preset', 'encoder', 'language', 'transcription_provider', 'record_inputs', 'general_hotword_files', 'expected_vocabulary_revision', 'library_root'];
+const GENERAL_PAYLOAD_KEYS = ['source', 'monitor', 'mic', 'preset', 'encoder', 'language', 'transcription_provider', 'record_inputs', 'mic_alert', 'video_insertion', 'general_hotword_files', 'expected_vocabulary_revision', 'library_root'];
 
 function snapshot(overrides = {}) {
   return {
@@ -90,10 +90,12 @@ const completeSession = () => ({
     quote: { text: '这个入口很显眼但我没找到返回', at: 754, kind: 'obstacle' } },
 });
 
-function reviewHTML() {
+function reviewHTML(gaps = 0) {
   const data = {
     id: 'synthetic-review', title: '示例游戏 · 合成回看', created: '2026-09-22T10:30:00',
     desktop: true, test: true, video: '/synthetic.webm',
+    voice_notice: gaps ? {source: gaps === 1 ? 'meter' : 'track',
+      ranges: Array.from({length: gaps}, (_, i) => ({start: 2 + i * 48, end: 35 + i * 48}))} : null,
     segments: Array.from({ length: 48 }, (_, i) => ({ start: i, end: i + 0.95, text: words[i % words.length] })),
   };
   const values = {
@@ -116,7 +118,7 @@ let media = null;
 const server = http.createServer((request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1');
   if (url.pathname === '/fixture') { response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><title>Synthetic fixture generator</title>'); return; }
-  if (url.pathname === '/review') { response.setHeader('Content-Type', 'text/html; charset=utf-8'); response.end(reviewHTML()); return; }
+  if (url.pathname === '/review') { response.setHeader('Content-Type', 'text/html; charset=utf-8'); response.end(reviewHTML(Number(url.searchParams.get('gaps')))); return; }
   if (url.pathname === '/synthetic.webm' && media) {
     evidence.mediaRequests ||= []; evidence.mediaRequests.push({ range: request.headers.range || null, bytes: media.length });
     response.setHeader('Content-Type', 'video/webm'); response.setHeader('Accept-Ranges', 'bytes');
@@ -267,6 +269,7 @@ async function bridge(page, state = snapshot()) {
       }
       if (method === 'install_skills') return { ok: true, data: { source: 'synthetic', results: [
         { agent: 'Claude Code', skill: 'think-aloud-judgments', state: 'installed', backup: null, extra_files: [] },
+        { agent: 'Claude Code', skill: 'think-aloud-export', state: 'installed', backup: null, extra_files: [] },
         { agent: 'Claude Code', skill: 'think-aloud-insight', state: 'updated', backup: 'D:\\synthetic-only\\backup', extra_files: [] }] } };
       if (method === 'open_layout_guide') return { ok: true, data: { requested: true } };
       if (method === 'ocr_action') {
@@ -583,6 +586,11 @@ async function homeChecks(context, origin) {
       assert.equal(await page.locator('#insightCount').innerText(), '6');
       assert.match(await page.locator('#openInsight .note').innerText(), /^6 个 · 最新报告 \d+月\d+日$/);
       await screen(page, 'home-last-complete-720x520');
+      const affected = { ...sessions[0], voice_notice: {source:'track',ranges:[{start:4,end:50}]} };
+      await patchSnapshot(page, {sessions:[affected,...sessions.slice(1)]});
+      await page.waitForFunction(() => document.querySelector('[data-last-review]')?.textContent.includes('无声'));
+      await noHorizontalOverflow(page);
+      await screen(page, 'home-last-mic-gap-720x520');
       for (const selector of ['#lastSession .quote', '[data-last-review]', '#openLibrary', '#openInsight', '#insightBrief']) await assertInsideViewport(page, selector);
       await page.locator('[data-last-review]').click(); assert.deepEqual((await calls(page, 'open_review')).at(-1).args, ['synthetic-complete']);
       await patchSnapshot(page, { readiness: { ready: false, checking: false, errors: [{ message: '麦克风未连接。' }] } });
@@ -777,7 +785,7 @@ async function settingsChecks(context, origin) {
     await screen(page, 'settings-game-720x520');
     await page.locator('#tabGeneral').click();
     assert.equal(await page.locator('#panelGeneral').isVisible(), true); assert.equal(await page.locator('#gameSubtabs').isVisible(), false);
-    for (const id of ['#mic', '#source', '#preset', '#encoder', '#recordInputs', '#providerTabs', '#language', '#hotwordFiles', '#libraryRoot', '#methodLink', '#updateGroup']) assert.equal(await page.locator(id).count(), 1, id);
+    for (const id of ['#mic', '#micAlert', '#source', '#preset', '#encoder', '#videoInsertion', '#recordInputs', '#providerTabs', '#language', '#hotwordFiles', '#libraryRoot', '#methodLink', '#updateGroup']) assert.equal(await page.locator(id).count(), 1, id);
     assert.equal(await page.locator('#updateGroup').isVisible(), true);
     await screen(page, 'settings-general-720x520');
     await closeSheet(page);
@@ -926,6 +934,10 @@ async function settingsChecks(context, origin) {
     await page.locator('#tabGeneral').click();
     assert.equal(await page.locator('#encoder').inputValue(), 'nvenc');
     await page.locator('#encoder').selectOption('x264');
+    assert.equal(await page.locator('#micAlert').inputValue(), 'sound');
+    assert.equal(await page.locator('#videoInsertion').inputValue(), 'auto');
+    await page.locator('#micAlert').selectOption('window');
+    await page.locator('#videoInsertion').selectOption('manual');
     await page.locator('#language').selectOption('en'); await page.locator('#cloudKey').fill('synthetic-new-key');
     await page.evaluate(() => { window.__syntheticFixture.saveFailure = '合成测试：保存失败。'; });
     await page.locator('#wizardNext').click();
@@ -938,6 +950,8 @@ async function settingsChecks(context, origin) {
     const general = (await calls(page, 'save_general')).at(-1);
     assert.deepEqual(Object.keys(general.args[0]).filter(key => !GENERAL_PAYLOAD_KEYS.includes(key)), [], JSON.stringify(general.args[0]));
     assert.equal(general.args[0].encoder, 'x264');
+    assert.equal(general.args[0].mic_alert, 'window');
+    assert.equal(general.args[0].video_insertion, 'manual');
     assert.equal(general.args[0].language, 'en'); assert.deepEqual(general.args[0].general_hotword_files.map(file => file.id), ['synthetic-reference']);
     const order = await page.evaluate(() => window.__syntheticFixture.calls.map(call => call.method).filter(name => ['save_general', 'save_cloud_key'].includes(name)));
     assert.deepEqual(order.slice(-2), ['save_general', 'save_cloud_key'], 'the key is saved only after the settings were saved');
@@ -1847,6 +1861,29 @@ async function reviewChecks(context, origin) {
     await screen(page, 'review-560x540');
     await page.locator('#fileActionsToggle').click(); await assertInsideViewport(page, '#fileActions');
     await screen(page, 'review-copy-menu-560x540'); await page.keyboard.press('Escape');
+  });
+  await check('compact review makes the mic interval directly clickable and multiple intervals selectable', async () => {
+    // 触发路径：用户 → 小窗口回看 → 从时段跳到无声前 → 不应让定位入口挤在打不开的滚动区。
+    for (const gaps of [1, 3]) {
+      await page.goto(origin + '/review?gaps=' + gaps);
+      await page.waitForFunction(() => document.querySelector('#video').readyState >= 2);
+      await assertInsideViewport(page, '#voiceSeek');
+      assert.equal(await page.locator('#voiceTimes').isVisible(), gaps > 1);
+      const rect = await box(page, '#voiceSeek');
+      assert.ok(rect.height >= 24);
+      assert.ok(await page.locator('#voiceNotice').evaluate(el=>el.parentElement.classList.contains('transcript-heading')));
+      if (gaps === 1) {
+        assert.match(await page.locator('#voiceSeek').innerText(), /约 00:02/);
+        await page.locator('#voiceSeek').click({ timeout: 2500 });
+        await page.waitForFunction(() => document.querySelector('#video').currentTime >= .95);
+      } else {
+        assert.equal(await page.locator('#voiceTimes option').count(), 3);
+        await page.locator('#voiceTimes').selectOption({ index: 1 });
+        assert.equal(await page.locator('#voiceTimes').evaluate(n=>n.selectedIndex), 1);
+      }
+      await noHorizontalOverflow(page);
+      await screen(page, 'review-mic-' + gaps + '-560x540');
+    }
   });
   await page.close();
 }

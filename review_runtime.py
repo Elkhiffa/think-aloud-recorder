@@ -12,7 +12,7 @@ import re
 import hashlib
 from functools import cache
 from app_paths import open_externally
-from session_metadata import session_title, session_presentation, rename_session as rename_session_metadata
+from session_metadata import session_title, session_presentation, voice_notice, rename_session as rename_session_metadata
 
 _LAYOUT_LOCK = threading.Lock()
 
@@ -237,6 +237,7 @@ def review_payload(folder, meta, segments, *, desktop=False):
                 game=str(meta.get('game', '')),
                 created=str(meta.get('created', '')), test=bool(meta.get('test')),
                 vault_path=str(Path(folder).resolve().parent.parent) if desktop else '../..',
+                voice_notice=voice_notice(meta),
                 inputs=read_inputs(), video_display=video_display_payload(folder),
                 video_includes_mic_track=meta.get('recording_format')=='hybrid_mp4',
                 preprocessing=preprocessing,

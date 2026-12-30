@@ -264,6 +264,21 @@ class SessionInputTests(unittest.TestCase):
         capture.stop.assert_called_once_with(duration=12, interrupted=False, error=None)
         client.disconnect.assert_called_once()
 
+    def test_stop_persists_microphone_gaps_before_media_work(self):
+        """触发路径：用户 → 无模型停录 → 重新打开场次 → 重听曾经静音的时间，不能只在录制窗口里看到。"""
+        session = self.session()
+        session._microphone_levels = MagicMock()
+        spans = [dict(start=7, end=40)]
+        session._microphone_levels.recording_ranges.return_value = spans
+        client = MagicMock()
+        client.send.return_value = SimpleNamespace(record_directory=str(session.path))
+        client.get_record_status.side_effect = [SimpleNamespace(output_active=True, output_duration=47000), SimpleNamespace(output_active=False)]
+        client.stop_record.return_value = SimpleNamespace(output_path=str(session.path / 'obs.mp4'))
+        with patch.object(recorder, 'client', return_value=client), patch.object(session, 'adopt_recording'), patch.object(session, 'prepare_video'):
+            session.stop()
+        session._microphone_levels.recording_ranges.assert_called_once_with(47)
+        self.assertEqual(recorder.Session(session.path).meta['mic_watch'], spans)
+
     def test_start_validation_and_stop_failures_release_owned_connections(self):
         client=MagicMock()
         with patch.object(recorder,'client',return_value=client), patch.object(recorder,'ensure_idle',side_effect=RuntimeError('synthetic busy')):
@@ -395,6 +410,23 @@ class SessionInputTests(unittest.TestCase):
         self.assertEqual(session.recording_path(), video)
         self.assertEqual(video.read_bytes(), b'synthetic fragments')
         self.assertEqual(list(session.path.glob('*.mp4')), [video])
+
+    def test_meter_uses_final_limit_after_x264_flush(self):
+        """触发路径：用户 → 软件编码录制时耳机静音 → 立刻结束再打开 → 编码队列会让停录前读到的片长少一秒多，定位过早。"""
+        from microphone_monitor import MicrophoneLevels
+        session = self.session(recording_format='hybrid_mp4',mic_watch=[dict(start=5.8,end=37.8)])
+        (session.path/'录像.mp4').write_bytes(b'synthetic')
+        levels = session._microphone_levels = MicrophoneLevels(clock=lambda: 0)
+        levels.muted = False
+        levels.track = True
+        for stamp in range(7,40):
+            levels.clock = lambda: stamp
+            levels.on_input_volume_meters(SimpleNamespace(inputs=[dict(inputName='口述',inputLevelsMul=[[0,0,0]])]))
+        session._mic_stop_at = 50
+        levels.clock = lambda: 53
+        with patch.object(recorder,'probe',return_value=dict(duration=50, audio=2, video=1)):
+            session.adopt_recording()
+        self.assertEqual(session.meta['mic_watch'],[dict(start=7,end=39)])
 
     def test_incomplete_hybrid_is_not_published(self):
         """触发路径：操作系统 → 录制刚开始就中断 → 恢复整理 → 没有完整双轨 → 回看入口误报可用。"""

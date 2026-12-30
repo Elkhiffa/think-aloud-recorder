@@ -124,7 +124,9 @@
       const tabs=`<div class="d-tabs" role="tablist" aria-label="整理结果">${version2?tab('problems',`问题 ${total}`):''}${tab('events',`体验事件 ${detail.result.events.length}`)}</div>`;
       body=`${tabs}<div id="deskFindings" class="d-findings"></div>`;
     }
-    const notes=(job?`<p class="d-note">${escape(job.state==='queued'?'等待转写，前面的场次完成后继续。':job.detail||'正在转写，可以继续录制。')}</p>`:'')+(s.error?`<p class="d-note warn">${escape(s.error)}</p>`:'');
+    const gaps=s.voice_notice?.ranges?.length||0;
+    const voice=gaps?`<p class="d-note warn">${s.voice_notice.source==='track'?'口述轨有':'录制时麦克风有'} ${gaps} 段几乎无声，打开回看可定位。</p>`:'';
+    const notes=voice+(job?`<p class="d-note">${escape(job.state==='queued'?'等待转写，前面的场次完成后继续。':job.detail||'正在转写，可以继续录制。')}</p>`:'')+(s.error?`<p class="d-note warn">${escape(s.error)}</p>`:'');
     // Version acceptance: single-session analysis and export only; insight leaves it out.
     const accept=`<div class="d-accept"><label title="只做单场整理和导出，不进洞察"><input type="checkbox" data-accept${s.acceptance?' checked':''}>版本验收</label>`
       +(s.acceptance?`<input id="acceptTarget" maxlength="120" autocomplete="off" placeholder="验收对象（选填，如玩法名）" aria-label="验收对象" value="${escape(s.acceptance_target||'')}">`:'')+'</div>';

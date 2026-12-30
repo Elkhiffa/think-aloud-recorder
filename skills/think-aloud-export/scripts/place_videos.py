@@ -7,7 +7,7 @@ POPO 的表格接口写不出附件卡片（照原样写回也只显示文字）
 表格读不了、连续两个视频重试后都没落下）时不再逐个试，剩下的全部列为没放上并写明原因。
 视频都已按编号存好，没放上的由用户手动拖进去。
 
-用法："$PY" -B -X utf8 place_videos.py <videos.json> --doc <docId> --work <工作目录>
+用法："$PY" -B -X utf8 place_videos.py <videos.json> --doc <docId> --work <工作目录> [--manual]
 videos.json：[{"row": 行号（从 0 起）, "col": 列号（从 0 起）, "file": "本地 mp4 路径"}]，按表里的先后排，编号照这个顺序。
 输出 JSON：folder（按编号存好的视频）、placed、skipped（目标格已有内容）、failed（所有没放上的，含没来得及试的，都带原因），
 stopped（因落错格或环境不可用而停下时的原因，没停为 null），stray（本批卡片出现在目标格以外的位置，需要用户删掉）。
@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from read_table import popo  # noqa: E402
@@ -31,8 +32,6 @@ POLL_SECONDS = 3
 RETRY_WAIT = 10
 # Two videos in a row that still don't land after their retry: the page or the login is the problem, not the files.
 FAILED_IN_A_ROW = 2
-# An empty spot in the sheet to take keyboard focus; a click only selects, and Ctrl+Home follows at once.
-FOCUS = (1600, 700)
 
 
 def video_name(number):
@@ -57,21 +56,47 @@ def plan(jobs, cells):
     return ready, skipped, done
 
 
-def script(url, job, path, first):
-    """One round in ego: select the cell by keyboard, then drop the file on the sheet."""
+def script(url, job, path, first, *, space='think aloud export', create=None):
+    """One ego round. Only drop inside a visible worksheet in the intended document."""
     arrows = f"for (let i = 0; i < {job['row']}; i++) await page.keyboard.press('ArrowDown');\nfor (let i = 0; i < {job['col']}; i++) await page.keyboard.press('ArrowRight');"
-    opening = f"await page.goto({json.dumps(url)});\nawait page.waitForTimeout(6000);\n" if first else ''
-    return f"""const task = await taskSpace("think aloud export");
+    opening = f"await page.goto({json.dumps(url)});\n" if first else ''
+    action = 'createTaskSpace' if (first if create is None else create) else 'useTaskSpace'
+    return f"""const task = await {action}({json.dumps(space)});
 const page = task.page("p1");
-{opening}await page.mouse.click({FOCUS[0]}, {FOCUS[1]}, {{ label: "focus the sheet" }});
+{opening}const expected = {json.dumps(url)};
+function sheetPoint(url) {{
+  const target = new URL(url);
+  const current = new URL(location.href);
+  if (current.origin !== target.origin || current.pathname !== target.pathname) return null;
+  const grids = document.querySelectorAll('[role=grid],canvas');
+  let best = null;
+  for (const grid of grids) {{
+    const rect = grid.getBoundingClientRect();
+    const left = Math.max(0,rect.left), top = Math.max(0,rect.top);
+    const w = Math.min(innerWidth,rect.right)-left, h = Math.min(innerHeight,rect.bottom)-top;
+    if (w < innerWidth * .4 || h < innerHeight * .3 || (best && best.area >= w*h)) continue;
+    for (const [dx,dy] of [[.8,.7],[.6,.5],[.4,.6]]) {{
+      const x = Math.floor(left+w*dx), y = Math.floor(top+h*dy);
+      const hit = document.elementFromPoint(x,y);
+      if (!hit || !grid.contains(hit) || hit.closest('button,a,input,textarea,[role=dialog],[contenteditable=true]')) continue;
+      best = {{ x, y, area:w*h }};
+      break;
+    }}
+  }}
+  return best;
+}}
+await page.waitForFunction(sheetPoint, expected, {{timeout:15000}});
+await page.snapshot();
+const point = await page.evaluate(sheetPoint, expected);
+if (!point) throw Error("worksheet unavailable");
+await page.mouse.click(point.x, point.y, {{ label: "focus the worksheet grid" }});
 await page.keyboard.press("Control+Home");
-await page.waitForTimeout(200);
 {arrows}
-await page.waitForTimeout(300);
+const current = await page.evaluate(sheetPoint, expected);
+if (!current) throw Error("worksheet no longer visible");
 const data = {{ items: [], files: [{json.dumps(str(path))}], dragOperationsMask: 1 }};
 for (const type of ["dragEnter", "dragOver", "drop"]) {{
-  await page.cdp("Input.dispatchDragEvent", {{ type, x: {FOCUS[0]}, y: {FOCUS[1]}, data }});
-  await page.waitForTimeout(200);
+  await page.cdp("Input.dispatchDragEvent", {{ type, x: current.x, y: current.y, data }});
 }}
 """
 
@@ -120,15 +145,19 @@ def look(cells, item):
     return any((cell['row'], cell['col']) == (item['row'], item['col']) and attachment_name(cell) == item['name'] for cell in cells)
 
 
-def place_all(ready, items, drop, read, wait=time.sleep):
+def place_all(ready, items, drop, read, wait=time.sleep, *, skipped=None):
     """Place each ready video; one that won't land is retried once and then left for the user, and the run goes on.
 
     drop(item, fresh) runs one ego round (fresh reopens the page) and returns the tail of ego's output; read() returns
     the sheet's cells. Either raises Unavailable when the environment is down. items is every numbered video in the
     batch, for the stray check. Returns (placed, failed, stopped, stray)."""
     placed, failed = [], []  # failed holds (item, reason) until the end
+    skipped = skipped if skipped is not None else []
     stopped, down, stray = None, False, []
     fresh, in_a_row = True, 0
+
+    class Occupied(Exception):
+        """A colleague or a delayed write has filled the cell between reads."""
 
     def check(item):
         """Read the sheet and say whether the item has landed; raises Stop when a card of this batch is out of place."""
@@ -137,7 +166,11 @@ def place_all(ready, items, drop, read, wait=time.sleep):
         if found:
             stray[:] = found
             raise Stop
-        return look(cells, item)
+        if look(cells, item):
+            return True
+        if any((c['row'], c['col']) == (item['row'], item['col']) and c.get('value') not in (None, '') for c in cells):
+            raise Occupied
+        return False
 
     def landed(item):
         for _ in range(UPLOAD_SECONDS // POLL_SECONDS):
@@ -168,6 +201,8 @@ def place_all(ready, items, drop, read, wait=time.sleep):
                             continue
             placed.append(entry(item))
             in_a_row, fresh = 0, False
+        except Occupied:
+            skipped.append(item)
         except Stop:
             where = '、'.join(f'{s["name"]} 在第 {s["row"]} 行第 {s["col"]} 列（应在第 {s["target_row"]} 行）' for s in stray)
             stopped = f'有视频落错了格子：{where}。按键选格在这张表上不可靠，剩下的没有放，免得放错行'
@@ -188,13 +223,31 @@ def place_all(ready, items, drop, read, wait=time.sleep):
 
 
 def ego_drop(ego, url, folder, round_file):
-    def drop(item, fresh):
-        round_file.write_text(script(url, item, folder / item['name'], fresh), encoding='utf-8')
+    space = 'Think Aloud ' + uuid.uuid4().hex[:12]
+    started = False
+
+    def run_round(source):
+        # One file per invocation: reusing a module URL can replay the previous drop.
+        path = round_file.with_name(round_file.stem + '-' + uuid.uuid4().hex[:12] + '.mjs')
         try:
-            run = subprocess.run([ego, 'nodejs', '-e', f"await import({json.dumps(round_file.as_uri())})"], capture_output=True, text=True, encoding='utf-8', errors='replace')
-        except OSError as error:
-            raise Unavailable(f'ego 浏览器启动不了：{error}') from error
-        return (run.stderr or run.stdout or '')[-160:].strip()
+            path.write_text(source, encoding='utf-8')
+            run = subprocess.run([ego, 'nodejs', '-e', f"await import({json.dumps(path.as_uri())})"],
+                                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise Unavailable('ego lite 未能启动或响应，请确认表中是否已有附件') from error
+        if run.returncode:
+            raise Unavailable('ego lite 未能操作这张表，请检查登录和表格页面')
+
+    def drop(item, fresh):
+        nonlocal started
+        run_round(script(url, item, folder / item['name'], fresh, space=space, create=not started))
+        started = True
+
+    def finish():
+        if started:
+            run_round(f'const task = await useTaskSpace({json.dumps(space)});\nawait task.finish({{keep:[]}});\n')
+
+    drop.finish = finish
     return drop
 
 
@@ -202,9 +255,57 @@ def sheet_reader(doc):
     def read():
         try:
             return read_cells(doc)
-        except SystemExit as error:
-            raise Unavailable(f'表格读不了：{error}') from error
+        except (SystemExit, OSError, KeyError, IndexError, TypeError, ValueError) as error:
+            # CLI errors can contain private document data. Do not copy them to the handover.
+            raise Unavailable('未能读取草稿表，请先检查 POPO CLI 登录和表格权限') from error
     return read
+
+
+def manual_preference():
+    """Read just this copy's saved choice, whether running from its directory or with its Python."""
+    for app in (Path(sys.executable).resolve().parent.parent, Path.cwd()):
+        if (app / 'portable.json').is_file() and (app / 'agent_cli.py').is_file():
+            try:
+                config = json.loads((app / 'config.json').read_text(encoding='utf-8-sig'))
+                return config.get('video_insertion', 'auto') == 'manual'
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, AttributeError):
+                # Path 5: a locked or unreadable preference must not trigger an unwanted upload.
+                return True
+    return False
+
+
+def address(row, col):
+    letters = ''
+    while col > 0:
+        col, digit = divmod(col - 1, 26)
+        letters = chr(65 + digit) + letters
+    return f'{letters}{row}'
+
+
+def checklist(report):
+    """A movable handoff. No network calls, private table URLs, or absolute source paths."""
+    path = Path(report['folder']).parent / '视频插入清单.txt'
+    pending = report['failed']
+    lines = ['Think Aloud  ·  私人草稿表', '',
+             f'已放好 {len(report["placed"])} 个    已有其他内容 {len(report["skipped"])} 格    待处理 {len(pending)} 个']
+    if report['stray']:
+        lines += ['', '有附件落错格。请先核对下面的位置，再处理空格。']
+        for item in report['stray']:
+            lines.append(f'{item["name"]}   目前在 {address(item["row"],item["col"])}，应在第 {item["target_row"]} 行')
+    if pending:
+        lines += ['', '打开私人草稿表和旁边的 videos 文件夹。先选中下列单元格，再把对应视频拖进去。',
+                  '每次确认文件名和位置。表里已经有内容的格子请跳过，上传中的先等它完成。', '']
+        for item in pending:
+            lines.append(f'{address(item["row"],item["col"])}    ←    {item["name"]}')
+    if report['skipped']:
+        lines += ['', '以下位置已有其他内容，已跳过。']
+        lines += [f'{address(i["row"],i["col"])}    {i["name"]}' for i in report['skipped']]
+    if report['stopped'] and pending:
+        lines += ['', report['stopped']]
+    path.write_text('\n'.join(lines) + '\n', encoding='utf-8-sig')
+    return str(path)
 
 
 def main():
@@ -212,8 +313,12 @@ def main():
     parser.add_argument('videos')
     parser.add_argument('--doc', required=True)
     parser.add_argument('--work', required=True)
+    parser.add_argument('--manual', action='store_true', help='只生成本地编号视频与清单，不启动浏览器')
     args = parser.parse_args()
-    jobs = json.loads(Path(args.videos).read_text(encoding='utf-8'))
+    jobs = json.loads(Path(args.videos).read_text(encoding='utf-8-sig'))
+    if any(type(job.get(key)) is not int or job[key] < 0 for job in jobs for key in ('row', 'col')):
+        parser.error('请按私人草稿表核对视频的行、列编号，从 0 起填整数。')
+    jobs.sort(key=lambda job: (job['row'], job['col']))
     folder = Path(args.work).resolve() / 'videos'
     folder.mkdir(parents=True, exist_ok=True)
     read = sheet_reader(args.doc)
@@ -223,19 +328,38 @@ def main():
         # Still number and copy the videos, so the user can drag them in by hand.
         cells, stopped = [], str(error)
     ready, skipped, done = plan(jobs, cells)
-    for item in ready + skipped + done:
-        shutil.copyfile(item['file'], folder / item['name'])
-    ego = shutil.which('ego-browser')
-    if not ego and not stopped:
-        stopped = '没有 ego 浏览器'
-    if stopped:
-        placed, failed, stray = [], [entry(item, stopped) for item in ready], []
+    items = ready + skipped + done
+    for item in items:
+        target = folder / item['name']
+        if Path(item['file']).resolve() != target.resolve():
+            shutil.copyfile(item['file'], target)
+    manual = args.manual or manual_preference()
+    stray = strays(cells, items)
+    if ready and not stopped:
+        if stray:
+            stopped = '发现视频位置不对，请核对后手动放入'
+        elif manual:
+            stopped = '已选择手动插入视频'
+        elif not (ego := shutil.which('ego-browser')):
+            stopped = '没有 ego 浏览器'
+    if stopped or not ready:
+        placed, failed = [], [entry(item, stopped) for item in ready]
     else:
         url = f'https://docs.popo.netease.com/lingxi/{args.doc}'
-        drop = ego_drop(ego, url, folder, Path(args.work).resolve() / 'place-round.mjs')
-        placed, failed, stopped, stray = place_all(ready, ready + skipped + done, drop, read)
+        drop = ego_drop(ego, url, folder, folder.parent / 'place-round.mjs')
+        placed, failed, stopped, stray = place_all(ready, items, drop, read, skipped=skipped)
+        if not stopped and not stray:
+            try:
+                drop.finish()
+            except Unavailable:
+                # Path 5: the browser may close after all verified writes. Keep the receipts.
+                stopped = '已核对表格，浏览器标签页可能仍在打开'
     report = dict(folder=str(folder), placed=[entry(i) for i in done] + placed, skipped=[entry(i, '目标格已有内容') for i in skipped],
                   failed=failed, stopped=stopped, stray=stray)
+    for group in ('placed', 'skipped', 'failed'):
+        for item in report[group]:
+            item['cell'] = address(item['row'], item['col'])
+    report['checklist'] = checklist(report)
     print(json.dumps(report, ensure_ascii=False))
 
 

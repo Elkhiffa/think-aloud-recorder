@@ -44,7 +44,7 @@ class TranscriptPersistenceTests(unittest.TestCase):
         with patch.object(recorder.Session, 'adopt_recording', lambda self: None), \
              patch.object(recorder.Session, 'prepare_video', lambda self, progress: None), \
              patch('recorder.run', lambda *args, **kwargs: (self.folder / '口述.flac').write_bytes(b'x')), \
-             patch('recorder.microphone_is_silent', lambda path: True), \
+             patch('recorder.microphone_is_silent', lambda path, *, ranges: True), \
              patch('transcription_runtime.profile', lambda settings: dict(provider='local', model='large-v3')), \
              patch('transcription_runtime.resume_profile', lambda path, cache, options, audio: options), \
              patch('speaker_roles.analyze_speakers', lambda path, segments: dict(speakers=[])), \

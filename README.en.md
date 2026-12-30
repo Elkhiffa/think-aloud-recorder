@@ -12,9 +12,11 @@ A think-aloud recorder for game UX research on Windows: record gameplay with you
 
 </div>
 
+**0.13.0 internal trial.** Extract to a new folder. The public download link points to the public release.
+
 ## What it does
 
-- **Record**: one button records the game window (or a whole display) through a bundled OBS, with your microphone on its own audio track. A short chime confirms that recording has really started.
+- **Record**: one button records the game window (or a whole display) through a bundled OBS, with your microphone on its own audio track. A rising cue confirms recording. A short falling tone warns once after 30 seconds of near silence. Choose window-only warnings under Settings → General. Review opens the affected times, which are checked against the isolated microphone track during transcription. The single MP4 contains the mix and a separate microphone track. Share it only with that in mind. NVIDIA NVENC is preferred and falls back to x264 before recording.
 - **Transcribe**: the microphone track is transcribed locally with Whisper large-v3, or in the cloud with Qwen using your own Bailian API key. Nothing is uploaded unless you choose the cloud option.
 - **Review**: each session opens in its own review window: the video, a word-level transcript that follows playback, and, if enabled, a timeline of keyboard, mouse and gamepad input. Once an agent has organized the session, a **Problems** tab groups its findings by type (confusion, obstacle, operation cost, negative feedback, bug, other; a bug also stays under its own type) and an **Experience events** tab walks through it event by event; both filter by type and every time jumps the video.
 - **Organize**: the desk window lists every session of a game with its state and problem mix, and shows the insight reports an agent writes into the library, with every quote linked back to the moment it was said.
@@ -36,7 +38,7 @@ Three skills in [`skills/`](skills) turn sessions into analysis:
 
 - [`think-aloud-judgments`](skills/think-aloud-judgments): organizes one session into traceable judgment instances (when it was said, which moment it refers to, which screen, and the evidence).
 - [`think-aloud-insight`](skills/think-aloud-insight): works across sessions. It files instances under the issue tree and, from an analysis brief you confirm, writes an insight report in which every claim cites its evidence.
-- [`think-aloud-export`](skills/think-aloud-export): writes one session's bugs and experience problems, with screenshots, into a new draft spreadsheet in your own POPO space. It never writes to anyone else's sheet. It needs `popo-cli`.
+- [`think-aloud-export`](skills/think-aloud-export): writes one session's bugs and experience problems, with screenshots, into a new draft spreadsheet in your own POPO space. It never writes to anyone else's sheet. It needs `popo-cli`. Install ego lite and sign in for automatic video insertion. Choose manual insertion in Settings → General or leave ego lite uninstalled to get a list matching each numbered video to its cell. Text and screenshots still go into the private draft.
 
 For a playtest, **复制直出指令** (copy the direct prompt) next to the latest session covers the whole way: the agent waits for the transcript, organizes the session and exports the draft sheet without further questions. It works for any game.
 

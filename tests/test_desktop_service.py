@@ -157,6 +157,46 @@ class DesktopServiceTests(unittest.TestCase):
             self.wait()
         chime.assert_not_called()
 
+    def test_mic_loss_cue_once_per_gap_and_optional(self):
+        """触发路径：用户 → 录游戏期间两次断音，中间恢复 → 每段响一次，关提醒或只录画面不响 → 频繁提示会干扰游玩。"""
+        from microphone_monitor import MicrophoneLevels
+        session = self.session(test=False)
+        def feed(state, seconds, peak=0):
+            for _ in range(seconds):
+                state.on_input_volume_meters(SimpleNamespace(inputs=[
+                    dict(inputName='口述',inputLevelsMul=[[0,peak,peak]])]))
+                self.t += 1
+        def arm():
+            self.t = 0
+            state = session._microphone_levels = MicrophoneLevels(clock=lambda: self.t)
+            state.muted = False
+            state.track = True
+            self.service._arm_microphone_alert(session)
+            return state
+        with patch.object(self.service, '_play_start_chime') as cue:
+            state = arm()
+            feed(state, 30)
+            cue.assert_not_called()
+            feed(state, 180)
+            cue.assert_called_once_with(loss=True)
+            feed(state, 3, .5)
+            feed(state, 31)
+            self.assertEqual(cue.call_count, 2)
+            self.service._cfg['mic_alert'] = 'window'
+            feed(arm(), 40)
+            self.service._cfg['mic_alert'] = 'sound'
+            session.meta['narration'] = False
+            feed(arm(), 40)
+            self.assertEqual(cue.call_count, 2)
+
+    def test_mic_cue_distinct_and_short(self):
+        """触发路径：用户 → 看游戏没看录制窗口 → 静音提醒与开始提示要容易分辨，避免误以为刚开始录制。"""
+        import io, wave
+        sound = bridge._start_chime(loss=True)
+        self.assertNotEqual(sound, bridge._start_chime())
+        with wave.open(io.BytesIO(sound)) as audio:
+            self.assertLess(audio.getnframes()/audio.getframerate(), .3)
+
     def test_start_chime_is_short_and_quiet(self):
         """触发路径：用户 → 开着游戏声音或戴耳机开始录制 → 提示音不刺耳、不盖过游戏 → 不修会让每次开始都被一声响亮的蜂鸣打断。"""
         import io

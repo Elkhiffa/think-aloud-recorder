@@ -135,6 +135,7 @@ button:disabled{cursor:default;opacity:.5}
 .empty{color:var(--muted)}
 /* 区块标题（上一场、全部场次、洞察）：宋体 22，是所在区块里最醒目的字 */
 .sec-title{font:700 var(--t3)/1.35 var(--serif);color:var(--ink)}
+.last-top .voice-warn{background:var(--warn-bg);color:var(--warn)}
 .last-top{display:flex;justify-content:space-between;align-items:center;gap:var(--s3)}
 .last-name{margin-top:var(--s1)}
 .last-section .last-name+.note{margin-bottom:var(--s2)}

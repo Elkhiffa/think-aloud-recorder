@@ -50,6 +50,21 @@ class SettingsSplitTests(unittest.TestCase):
         self.assertTrue(second['ok'], second)
         return first['data']['id'], second['data']['id']
 
+    def test_sound_and_manual_video_preferences_follow_the_user(self):
+        """触发路径：用户 → 设置仅窗口提示和手动放视频 → 切到另一个游戏再整理 → 偏好丢失会突然响铃或自动传视频。"""
+        self.assertEqual(self.service._public_config()['mic_alert'], 'sound')
+        self.assertEqual(self.service._public_config()['video_insertion'], 'auto')
+        games = self.make_games()
+        choices = dict(mic_alert='window', video_insertion='manual')
+        saved = self.service.save_general(choices)
+        self.assertTrue(saved['ok'], saved)
+        for key, value in choices.items():
+            self.assertEqual(self.service._public_config()[key], value)
+            for game in games:
+                self.assertEqual(self.service._cfg['presets'][game][key], value)
+            self.assertFalse(self.service.save_general({key:'invalid'})['ok'])
+            self.assertEqual(self.service._public_config()[key], value)
+
     def test_general_settings_reach_every_game_and_keep_each_window(self):
         first, second = self.make_games()
         result = self.service.save_general({'preset': '流畅 1080p60', 'transcription_provider': 'local',

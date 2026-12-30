@@ -259,7 +259,7 @@ function toStep(f,key){
   for(let i=0;i<4&&f.run('currentStepKey()')!==key;i++){f.elements.get('wizardNext').onclick();assert.equal(f.elements.get('wizardError').textContent,'');}
   assert.equal(f.run('currentStepKey()'),key);
 }
-const GENERAL_KEYS=['source','monitor','mic','preset','encoder','language','transcription_provider','record_inputs'];
+const GENERAL_KEYS=['source','monitor','mic','preset','encoder','language','transcription_provider','record_inputs','mic_alert','video_insertion'];
 const GAME_PAYLOAD_KEYS=['name','game','window','vault','hotword_manual','game_hotword_files','playtest_of','playtest_target','expected_vocabulary_revision','confirmed_vault'];
 const mergeFiles=(general,game)=>{const seen=new Set();return [...general,...game].filter(file=>file&&!seen.has(file.id)&&seen.add(file.id));};
 async function settle(){for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));}
@@ -340,6 +340,9 @@ test('actual settings save stores only the edited tab, then polls fresh state be
   assert.equal(f.elements.get('sheetMessage').textContent,'');assert.equal(f.elements.get('wizardNext').classList.contains('hidden'),true);
   assert.equal(f.elements.get('recordButton').disabled,true);
   openGeneral(f);const language=f.elements.get('language');language.value='en';language.listeners.change();
+  const micAlert=f.elements.get('micAlert'),insertion=f.elements.get('videoInsertion');
+  assert.equal(micAlert.value,'sound');assert.equal(insertion.value,'auto');
+  micAlert.value='window';micAlert.listeners.change();insertion.value='manual';insertion.listeners.change();
   const encoder=f.elements.get('encoder');assert.equal(encoder.value,'nvenc');
   encoder.value='x264';encoder.listeners.change();
   before=f.calls.length;f.elements.get('wizardNext').onclick();await settle();
@@ -348,6 +351,7 @@ test('actual settings save stores only the edited tab, then polls fresh state be
   assert.equal(calls[0].args[0].language,'en');assert.equal(calls.at(-1).name,'get_state');
   assert.equal(f.run('store.saved.language'),'en');assert.equal(f.run('store.saved.game'),'Edited preset');
   assert.equal(f.run('store.saved.encoder'),'x264');
+  assert.equal(f.run('store.saved.mic_alert'),'window');assert.equal(f.run('store.saved.video_insertion'),'manual');
   assert.equal(f.calls.some(call=>call.name==='start_recording'),false);
 });
 

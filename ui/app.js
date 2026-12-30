@@ -11,7 +11,7 @@ let dialogGeneration=0,connectionMessage='',lastActivitySignature='',actionConte
 let deviceInventoryRequest=null;
 let updatePending='',updateError='',updateChannelDirty=false,updateInstallAccepted=false;
 let microphoneRequest=null,microphoneSession=null,microphoneUpdated=0;
-let microphoneQuiet=0,microphoneWarning=false;
+let microphoneWarning='',microphoneReason='',waitingForMic=false,micRestoredUntil=0;
 const setText=(id,value)=>{const n=document.getElementById(id);const text=String(value??'');if(n.textContent!==text)n.textContent=text;};
 const show=(id,value)=>document.getElementById(id).classList.toggle('hidden',!value);
 function notify(message){clearTimeout(toastTimer);setText('toast',message);$('#toast').classList.add('show');toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),6000);}
@@ -114,7 +114,7 @@ function liveAlerts(){
  const a=store.activity,status=a.status||'',list=[];
  if(status.startsWith('录制中 · '))status.slice(6).split(' · ').forEach(name=>list.push([name,liveAlertNotes[name]||(/操作记录/.test(name)?a.detail:'')]));
  else if(/中断|异常|失败/.test(status))list.push([status,a.detail]);
- if(microphoneWarning)list.push(['超过 2 分钟没有收到麦克风声音','如果你正在说话，看一下麦克风的静音键、连接和所选设备。录像仍在继续。']);
+ if(microphoneWarning)list.push([microphoneWarning,microphoneReason]);
  return list;
 }
 function renderHome(){
@@ -252,7 +252,9 @@ function renderLast(){
   body=bar+legend+quote;
  }else if(p.state==='checking')body='<p class="note">正在核对整理结果，完成后显示问题分布。</p>';
  else body=pipeline(s,store.sessionJob(s.id),sessionKind(s),p);
- $('#lastSession').innerHTML=`<div class="last-top"><h2 class="sec-title">上一场</h2><button class="btn sm" data-last-review="${escapeHTML(s.id)}"${canReview(s)?'':' disabled'}>回看</button></div><p class="last-name">${escapeHTML(title.text)}${s.test?'<span class="test-tag">合成测试</span>':''}</p><p class="note">${escapeHTML(when)}</p>${body}`;
+ const gaps=s.voice_notice?.ranges?.length||0;
+ const reviewLabel=gaps?(s.voice_notice.source==='track'?'口述轨':'麦克风')+'有 '+gaps+' 段几乎无声 · 回看':'回看';
+ $('#lastSession').innerHTML=`<div class="last-top"><h2 class="sec-title">上一场</h2><button class="btn sm${gaps?' voice-warn':''}" data-last-review="${escapeHTML(s.id)}"${canReview(s)?'':' disabled'}>${escapeHTML(reviewLabel)}</button></div><p class="last-name">${escapeHTML(title.text)}${s.test?'<span class="test-tag">合成测试</span>':''}</p><p class="note">${escapeHTML(when)}</p>${body}`;
  $$('#lastSession [data-flex]').forEach(el=>{el.style.flex=el.dataset.flex;});
 }
 function renderInsight(){const insight=store.snapshot?.insight||{},latest=insight.latest;setText('insightCount',insight.insights??'—');let brief=' · 还没有报告';if(latest){const d=new Date(latest.modified*1000);brief=' · 最新报告 '+(Number.isNaN(d.getTime())?latest.name:shortDate(d));}setText('insightBrief',brief);}
@@ -289,31 +291,34 @@ function showMicrophone(data={state:'connecting',level:0}){
  $('#microphoneFill').style.clipPath=`inset(0 ${((1-value)*100).toFixed(1)}% 0 0)`;
  $('#microphoneLevel').setAttribute('aria-valuenow',Math.round(value*100));
  $('#microphoneLevel').setAttribute('aria-valuetext',copy[0]);
-}
-function refreshMicrophoneWarning(){
- const quiet=microphoneQuiet+Math.max(0,(performance.now()-microphoneUpdated)/1000);
- const warning=!!microphoneSession&&quiet>=120;
- if(warning!==microphoneWarning){microphoneWarning=warning;renderHome();}
+ let warning='';
+ if(state==='muted'||state==='unrouted')warning=copy[0];
+ else if(state==='silent'){
+  if(data.no_signal_seconds>=30)warning='麦克风已连续 30 秒几乎无声';
+  else if(data.quiet_seconds>=120)warning='超过 2 分钟没有收到麦克风声音';
+ }
+ if(warning){waitingForMic=true;micRestoredUntil=0;}
+ else if(waitingForMic&&['signal','loud'].includes(state)){waitingForMic=false;micRestoredUntil=performance.now()+5000;}
+ const subtitle=$('#liveSubtitle'),text=performance.now()<micRestoredUntil?'已收到麦克风声音':'正在录制';
+ if(subtitle.textContent!==text)subtitle.textContent=text;
+ if(warning!==microphoneWarning){microphoneWarning=warning;microphoneReason=copy[1];renderHome();}
 }
 function syncMicrophoneVisibility(){
  const id=store.recording?store.activity.active_id:null;
  show('microphoneMonitor',!!id);
- if(id!==microphoneSession){microphoneSession=id;microphoneUpdated=performance.now();microphoneQuiet=0;microphoneWarning=false;$('#microphoneMonitor').title='麦克风音量';showMicrophone();}
+ if(id!==microphoneSession){microphoneSession=id;microphoneUpdated=performance.now();microphoneWarning='';waitingForMic=false;micRestoredUntil=0;$('#microphoneMonitor').title='麦克风音量';showMicrophone();}
  if(id&&!store.connected)showMicrophone({state:'unavailable'});
 }
 async function pollMicrophone(){
  syncMicrophoneVisibility();
  const id=microphoneSession;if(!id)return;
- refreshMicrophoneWarning();
  if(performance.now()-microphoneUpdated>2500)showMicrophone({state:'unavailable'});
  if(microphoneRequest||!store.connected)return;
  const token={};microphoneRequest=token;
  try{
   const data=await api('get_microphone_state');
   if(id===microphoneSession&&store.connected&&data?.session_id===id){
-   const elapsed=Math.max(0,(performance.now()-microphoneUpdated)/1000);
-   microphoneQuiet=Number.isFinite(data.quiet_seconds)?Math.max(0,data.quiet_seconds):['signal','loud'].includes(data.state)?0:microphoneQuiet+elapsed;
-   microphoneUpdated=performance.now();showMicrophone(data);refreshMicrophoneWarning();
+   microphoneUpdated=performance.now();showMicrophone(data);
   }
  }catch(_){if(id===microphoneSession)showMicrophone({state:'unavailable'});}
  finally{if(microphoneRequest===token)microphoneRequest=null;}

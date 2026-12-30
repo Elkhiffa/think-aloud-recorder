@@ -35,13 +35,14 @@ import vocabulary_agent
 
 PUBLIC_KEYS = ('game', 'vault', 'preset', 'encoder', 'source', 'window', 'monitor', 'mic',
                'language', 'hotwords', 'hotword_files', 'hotword_manual',
-               'transcription_provider', 'record_inputs', 'playtest_of', 'playtest_target', 'configured')
+               'transcription_provider', 'record_inputs', 'mic_alert', 'video_insertion', 'playtest_of', 'playtest_target', 'configured')
 EDITABLE_KEYS = set(PUBLIC_KEYS) - {'configured'}
 PRESET_KEYS = ('preset', 'source', 'window', 'monitor', 'mic', 'language', 'hotwords',
                'hotword_files', 'hotword_manual', 'record_inputs')
 # Settings shared by every game. Each game keeps only its name, window, folder and its own vocabulary;
 # saving general settings writes these keys into every game so recording keeps reading one preset.
-GENERAL_KEYS = ('source', 'monitor', 'mic', 'preset', 'encoder', 'language', 'transcription_provider', 'record_inputs')
+GENERAL_KEYS = ('source', 'monitor', 'mic', 'preset', 'encoder', 'language', 'transcription_provider', 'record_inputs',
+                'mic_alert', 'video_insertion')
 SUSPECT_STATES = {'录制中', '启动中', '保存中'}
 READINESS_MAX_AGE = 15
 # The two analysis skills' install steps; the in-app usage guide links here.
@@ -50,19 +51,19 @@ SKILL_GUIDE = 'https://github.com/Elkhiffa/think-aloud-recorder/blob/main/docs/a
 LAYOUT_GUIDE = 'https://github.com/Elkhiffa/think-aloud-recorder/blob/main/docs/layouts/README.md'
 
 
-_CHIME = None
+_CHIMES = {}
 
 
-def _start_chime():
-    """Two soft rising sine notes (about 0.2 s, low level) as an in-memory WAV."""
-    global _CHIME
-    if _CHIME is None:
+def _start_chime(*, loss=False):
+    """Short, quiet in-memory WAVs. A falling double beep distinguishes a mic warning."""
+    if loss not in _CHIMES:
         import io
         import math
         import struct
         import wave
         rate, samples = 44100, []
-        for start, frequency, length in ((0.0, 659.25, .12), (.07, 880.0, .14)):
+        pulses = ((0., 940., .11), (.14, 530., .15)) if loss else ((0., 659.25, .12), (.07, 880., .14))
+        for start, frequency, length in pulses:
             offset = int(start * rate)
             for index in range(int(length * rate)):
                 t = index / rate
@@ -78,8 +79,8 @@ def _start_chime():
             output.setframerate(rate)
             output.writeframes(b''.join(struct.pack('<h', int(max(-1.0, min(1.0, value)) * 32767))
                                         for value in samples))
-        _CHIME = buffer.getvalue()
-    return _CHIME
+        _CHIMES[loss] = buffer.getvalue()
+    return _CHIMES[loss]
 
 
 def ok(data=None):
@@ -362,6 +363,8 @@ class DesktopService:
 
     def _initialize_presets(self):
         self._cfg.setdefault('encoder', 'nvenc')
+        self._cfg.setdefault('mic_alert', 'sound')
+        self._cfg.setdefault('video_insertion', 'auto')
         self._normalize_input_choice(self._cfg)
         self._normalize_hotword_config(self._cfg)
         migrated = 'presets' not in self._cfg
@@ -376,6 +379,8 @@ class DesktopService:
             # playtest game would keep its values.
             value.setdefault('playtest_of', '')
             value.setdefault('encoder', 'nvenc')
+            value.setdefault('mic_alert', self._cfg['mic_alert'])
+            value.setdefault('video_insertion', self._cfg['video_insertion'])
             value.setdefault('playtest_target', '')
             self._normalize_input_choice(value)
             self._normalize_hotword_config(value)
@@ -626,7 +631,7 @@ class DesktopService:
                              device_inventory=deepcopy(self._device_inventory),
                              component_sync=deepcopy(self._component_sync))
             from agent_protocol import list_status
-            from session_metadata import acceptance, session_presentation
+            from session_metadata import acceptance, session_presentation, voice_notice
             entries = self._session_entries(vault, first_default)
             visible = self._visible_session_paths({ident: path for ident, (path, _) in entries.items()}, job_paths)
             current_vault = Path(vault).resolve()
@@ -643,7 +648,7 @@ class DesktopService:
                         unchecked.add(str(path))
                     video = path / '录像.mp4'
                     sessions.append(dict(id=ident, game=meta.get('game', ''),
-                                         **session_presentation(meta),
+                                         **session_presentation(meta), voice_notice=voice_notice(meta),
                                          preprocessing=preprocessing,
                                          can_review=video.is_file() and video.resolve().parent == path
                                              and active_path != path,
@@ -1211,6 +1216,8 @@ class DesktopService:
         updated['vault'] = self._validate_vault(updated.get('vault'))
         for key, allowed in [('preset', recorder.PRESETS), ('source', ['游戏窗口', '整个显示器']),
                              ('encoder', ['x264', 'nvenc']),
+                             ('mic_alert', ['sound', 'window']),
+                             ('video_insertion', ['auto', 'manual']),
                              ('language', ['zh', 'en', 'ja', '']),
                              ('transcription_provider', ['later', 'local', 'qwen'])]:
             if updated.get(key) not in allowed:
@@ -1827,6 +1834,7 @@ class DesktopService:
                 if no_microphone:
                     # No narration track content: never transcribed; review says so.
                     session.update(narration=False)
+                self._arm_microphone_alert(session)
                 with self._lock:
                     self._active = session
                 self._report_recording_state(session, '录像已开始。')
@@ -1857,16 +1865,20 @@ class DesktopService:
             except Exception as error:
                 return self._error(error)
 
-    def _play_start_chime(self):
-        """A short, soft cue the moment OBS confirms the video started, so the user can turn back to the game."""
+    def _arm_microphone_alert(self, session):
+        if session.meta.get('narration') is not False and self._cfg.get('mic_alert') == 'sound':
+            session.set_microphone_alert(lambda: self._play_start_chime(loss=True))
+
+    def _play_start_chime(self, *, loss=False):
+        """The recording and optional mic warnings must also work while the game is in front."""
         def play():
             try:
                 import winsound
-                winsound.PlaySound(_start_chime(), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+                winsound.PlaySound(_start_chime(loss=loss), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
             except Exception:
                 # Path 5: no audio device or a muted/disabled sound service never affects the recording.
                 pass
-        threading.Thread(target=play, daemon=True, name='start-chime').start()
+        threading.Thread(target=play, daemon=True, name='mic-warning' if loss else 'start-chime').start()
 
     def _report_recording_state(self, session, detail, picture=()):
         meta = session.meta
@@ -2590,6 +2602,7 @@ class DesktopService:
                         session = self._active
                     else:
                         session.finish_inputs(interrupted=True,error='上次操作采集已中断，恢复录像连接不会重新开启采集。')
+                    self._arm_microphone_alert(session)
                     self._active = session
                     self._uncertain_ids.discard(ident)
                     session.update(state='录制中', recording_uncertain=False)

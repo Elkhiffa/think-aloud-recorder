@@ -70,8 +70,13 @@ def transcription_status(folder):
         published = True
     except (OSError, ValueError, TypeError):
         published = False
-    return dict(session_id=meta.get('id'), state=state, error=error, published=published,
-                preprocessing=protocol.preprocessing_status(folder).get('state'))
+    from session_metadata import voice_notice
+    result = dict(session_id=meta.get('id'), state=state, error=error, published=published,
+                  preprocessing=protocol.preprocessing_status(folder).get('state'))
+    notice = voice_notice(meta)
+    if notice:
+        result['voice_notice'] = notice
+    return result
 
 
 def frame(folder, at, output, width=1280):

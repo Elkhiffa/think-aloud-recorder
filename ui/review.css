@@ -10,6 +10,15 @@ button:hover{background:var(--bg);border-color:var(--strong-line)}
 button:focus-visible,input:focus-visible,#lines:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 button:disabled{color:var(--muted);cursor:wait;background:var(--soft)}
 [hidden]{display:none!important}
+.voice-notice{display:flex;align-items:center;flex:none;gap:4px;margin:0 0 4px;border-radius:6px;background:var(--warn-bg);color:var(--warn)}
+.voice-notice button,.voice-notice select{font:inherit;font-variant-numeric:tabular-nums;font-size:13px;line-height:18px;min-height:28px;color:inherit;background:transparent;border:0;padding:4px 8px;cursor:pointer}
+.voice-notice select{flex:1;min-width:0}
+.voice-notice button{white-space:nowrap}
+.transcript-heading .voice-notice{flex:0 1 auto;min-width:0;margin:0}
+.transcript-heading .voice-notice select{flex-basis:auto}
+.transcript-heading:has(.voice-notice:not([hidden])) .review-tabs{flex-shrink:0;gap:10px}
+.voice-notice select[hidden]+button{width:100%;text-align:left;text-overflow:ellipsis;overflow:hidden}
+.voice-notice button:hover{text-decoration:underline}
 .preprocessing-notice{flex:none;margin:0 0 8px;font-size:14px;color:var(--muted);overflow-wrap:anywhere}
 .input-capture-notice{flex:none;margin:8px 0;font-size:14px;color:var(--warn);overflow-wrap:anywhere}
 .experience-events{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 8px 24px 4px;scrollbar-gutter:stable;overflow-wrap:anywhere}

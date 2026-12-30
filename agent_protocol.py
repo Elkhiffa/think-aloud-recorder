@@ -520,6 +520,11 @@ def evidence(folder, start=None, end=None):
         value['inputs']['matching_intervals'] = len(rows)
         for field in ('gaps', 'window_states'):
             value['coverage'][field] = [row for row in inputs[field] if inside(row)]
+    from session_metadata import voice_notice
+    notice = voice_notice(meta)
+    if notice:
+        value['coverage']['mic_quiet_ranges'] = [dict(span, source=notice['source']) for span in notice['ranges']
+                                                 if start is None or inside(span)]
     # Do not return a mixture when transcription or synchronization changes
     # during a read. The caller can retry with the new ready manifest.
     if _ready(folder)[2] != revision:

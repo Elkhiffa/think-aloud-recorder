@@ -83,6 +83,34 @@ def session_presentation(meta):
                 activity_details=value['activity_details'])
 
 
+def voice_notice(meta):
+    """A checked isolated track supersedes the approximate live meter, even when clear."""
+    if meta.get('narration') is False:
+        return None
+    check = meta.get('audio_check')
+    checked = isinstance(check, dict) and isinstance(check.get('quiet_ranges'), list)
+    spans = check['quiet_ranges'] if checked else meta.get('mic_watch')
+    if not isinstance(spans, list) or not spans:
+        return None
+    # Path 4: optional or damaged timing data must not hide an older recording.
+    media = meta.get('media')
+    duration = media.get('duration') if isinstance(media, dict) else None
+    valid = []
+    for span in spans:
+        if not isinstance(span, dict):
+            continue
+        start, end = span.get('start'), span.get('end')
+        if type(start) not in (int, float) or type(end) not in (int, float):
+            continue
+        if type(duration) in (int, float) and duration > 0:
+            end = min(end, duration)
+        if 0 <= start < end < float('inf'):
+            valid.append(dict(start=start, end=end))
+    if valid:
+        return dict(source='track' if checked else 'meter', ranges=valid)
+    return None
+
+
 def session_title(meta):
     return session_presentation(meta)['title']
 
