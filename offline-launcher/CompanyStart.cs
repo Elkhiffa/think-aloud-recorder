@@ -19,7 +19,7 @@ using System.Windows.Forms;
 
 internal static class CompanyStart {
     const string ZipName = "ExperienceRecorder-0.13.1-windows-x64-candidate.zip";
-    const string ZipSHA = "1BC0E9567CC97C36F603D1123960D245BF8A5BB8DB76BF78454975DBB1B8FAAB";
+    const string ZipSHA = "14818C09E7070666D5504F9AC5ABBDF9CDABF009FAFF44108F9403B6F71CDFE9";
     const string ExeSHA = "E0BBE325E50CC22611A4D617C6A9F5C48D400198AE223092BE1203293FBB63EC";
     const string SetupSHA = "E0DB05F610F5162D69D686AB7B13EA9775F806160DFCA1C0638E0EF5AFAA1FA2";
     const string Title = "Think Aloud  0.13.1";
