@@ -38,6 +38,8 @@ def metadata_path(path):
 
 # Set by portable_entry.restart_elevated when the recorder runs with administrator rights.
 ELEVATED = 'THINK_ALOUD_ELEVATED'
+# Set instead when the installed recorder has to run without them.
+NORMAL_LEVEL = 'THINK_ALOUD_NORMAL_LEVEL'
 
 
 def open_externally(target, fallback):

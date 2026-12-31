@@ -115,6 +115,8 @@ def run_window(root):
     service.set_update_lifecycle(windows.review_count, windows.close_for_update)
     from update_installer import acknowledge_start
     window.events.loaded += lambda: acknowledge_start(root)
+    from portable_entry import warn_normal_level
+    window.events.loaded += lambda: warn_normal_level()
     window.events.loaded += service.sync_components
     window.events.loaded += service.check_startup_update
     # Explicit renderer prevents silent fallback to the obsolete MSHTML engine.
