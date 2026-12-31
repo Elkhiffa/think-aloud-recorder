@@ -12,17 +12,17 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Think Aloud 公司试用启动工具")]
-[assembly: AssemblyDescription("打开独立的 Think Aloud 0.13.0 公司试用副本")]
+[assembly: AssemblyDescription("打开独立的 Think Aloud 0.13.1 公司试用副本")]
 [assembly: AssemblyProduct("Think Aloud 公司试用")]
-[assembly: AssemblyVersion("0.13.0.0")]
-[assembly: AssemblyFileVersion("0.13.0.0")]
+[assembly: AssemblyVersion("0.13.1.0")]
+[assembly: AssemblyFileVersion("0.13.1.0")]
 
 internal static class CompanyStart {
-    const string ZipName = "ExperienceRecorder-0.13.0-windows-x64-candidate.zip";
-    const string ZipSHA = "51FC8CA061BD87135E603486A53C9AC4A8EED7B7C33E806581293A58FEFFC170";
-    const string ExeSHA = "31E5AE3BB5C928A99A372FC3F843EE457E4AEB6EC26CB5A26F90043D363D6ABA";
+    const string ZipName = "ExperienceRecorder-0.13.1-windows-x64-candidate.zip";
+    const string ZipSHA = "1BC0E9567CC97C36F603D1123960D245BF8A5BB8DB76BF78454975DBB1B8FAAB";
+    const string ExeSHA = "E0BBE325E50CC22611A4D617C6A9F5C48D400198AE223092BE1203293FBB63EC";
     const string SetupSHA = "E0DB05F610F5162D69D686AB7B13EA9775F806160DFCA1C0638E0EF5AFAA1FA2";
-    const string Title = "Think Aloud  0.13.0";
+    const string Title = "Think Aloud  0.13.1";
     static readonly string Root = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
     static readonly string Materials = Path.Combine(Root, "配套文件");
     static readonly string Product = Path.Combine(Root, "程序");
@@ -99,7 +99,7 @@ internal static class CompanyStart {
     }
     static string Reason(Exception ex) {
         if (ex is InvalidDataException) return ex.Message;
-        if (ex is PathTooLongException) return "请把整个试用文件夹放到较短的本地路径，如 D:\\Think Aloud 0.13.0。";
+        if (ex is PathTooLongException) return "请把整个试用文件夹放到较短的本地路径，如 D:\\Think Aloud 0.13.1。";
         if (ex is UnauthorizedAccessException) return "无法写入当前目录。请在本机选一个可以写入的文件夹完整解压。";
         return "请确认当前目录可写、空间足够，并且公司允许打开本程序。请保留现有文件。\n\n" + ex.Message;
     }
