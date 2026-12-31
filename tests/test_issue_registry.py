@@ -45,6 +45,16 @@ class IssueRegistryTests(unittest.TestCase):
         protocol.submit(folder, job['token'], result)
         return folder
 
+    def test_new_vault_accepts_a_stated_bug(self):
+        """触发路径：同事第一次用，资料库里还没有 issues.json → 第一场整理里有明说的 bug，带 BUG 标签提交应成功。"""
+        (self.vault / issues.FILE).unlink()
+        folder = self.make_session('first', '2026-12-31T12:00:00+08:00', [issues.BUG])
+        self.assertEqual(protocol.preprocessing_status(folder)['state'], 'complete')
+        self.assertFalse((self.vault / issues.FILE).exists())
+        missing = issues.read_registry(self.vault)
+        protocol._write(self.vault, issues.FILE, dict(version=1, issues=[]))
+        self.assertEqual(missing, issues.read_registry(self.vault))
+
     def test_query_filters_issue_across_complete_sessions(self):
         """触发路径：用户要处理“目标丢失”议题 → 需要列出所有场次中挂了该标签的实例，按时间排序依次回看。"""
         self.make_session('later', '2026-10-09T12:00:00+08:00', ['TA-01'])

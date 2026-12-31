@@ -77,9 +77,9 @@ def _status(value):
 
 def read_registry(vault):
     path = Path(vault).resolve() / FILE
-    # 路径 2/3：尚未创建议题的资料库从空表开始，未知引用仍由协议拒绝。
+    # 路径 2/3：尚未创建议题的资料库从空表开始，只有固定的 BUG；未知引用仍由协议拒绝。
     if not path.is_file():
-        return dict(version=1, issues=[])
+        return dict(version=1, issues=[_bug_issue()])
     data = json.loads(path.read_text(encoding='utf-8-sig'))
     if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('issues'), list):
         raise ValueError('issues.json 必须是 version=1 的议题目录。')
