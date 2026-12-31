@@ -221,6 +221,27 @@ class PlaceAllTests(unittest.TestCase):
             self.assertNotIn('waitForTimeout', body)
             self.assertNotIn('1600, 700', body)
 
+    def test_browser_error_names_the_real_cause(self):
+        """触发路径：放录屏失败 → 没登录、表格没显示、其他错误各说各的，不再一律让人去查登录，也不带出 ego 原文。"""
+        said = {'TA_LEFT_SHEET': '没登录 POPO', 'TA_NO_SHEET': '没有显示出表格', '其他': '中途出错'}
+        for word, expected in said.items():
+            with self.subTest(word), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                drop = place.ego_drop('ego-browser', 'https://x', base, base / 'place-round.mjs')
+                run = mock.Mock(returncode=1, stdout='', stderr=f'private Error: {word}')
+                with mock.patch.object(place.subprocess, 'run', return_value=run):
+                    with self.assertRaises(place.Unavailable) as caught:
+                        drop(jobs_named(2)[0], True)
+                self.assertIn(expected, str(caught.exception))
+                self.assertNotIn('private', str(caught.exception))
+
+    def test_the_sheet_is_found_inside_popo_s_own_frame_only(self):
+        """触发路径：POPO 把表格放进 office.netease.com 的内嵌框 → 外层页面没有表格元素 → 认这个来源的内嵌框，等里面画出表格再按键。"""
+        body = place.script('https://x', dict(row=2, col=1), 'a.mp4', True)
+        self.assertIn('[role=grid],canvas,iframe', body)
+        self.assertIn('new URL(grid.src).origin === "https://office.netease.com"', body)
+        self.assertLess(body.index('await drawn(found)'), body.index('page.mouse.click'))
+
     def test_without_ego_every_video_is_numbered_and_listed_for_the_user(self):
         """触发路径：2 → 在没装 ego 的 agent 里跑 place_videos.py → 找不到 ego-browser → 视频照样按编号存好，全部列为没放上、写明原因 → 否则用户不知道该拖哪个文件。"""
         with tempfile.TemporaryDirectory() as folder:

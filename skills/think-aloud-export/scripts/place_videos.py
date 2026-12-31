@@ -32,6 +32,15 @@ POLL_SECONDS = 3
 RETRY_WAIT = 10
 # Two videos in a row that still don't land after their retry: the page or the login is the problem, not the files.
 FAILED_IN_A_ROW = 2
+# POPO draws the worksheet inside a frame from this site, so the outer page has no grid of its own.
+SHEET_FRAME = 'https://office.netease.com'
+SHEET_SECONDS = 30
+# The browser round reports why it stopped with one of these words; the words shown to the user are fixed here, because
+# ego's own output can contain private document data.
+REASONS = {
+    'TA_LEFT_SHEET': '浏览器没有停在这张表的页面上，多半是 ego 里还没登录 POPO。请在 ego 里打开这张表，确认能看到内容再重试',
+    'TA_NO_SHEET': f'页面打开了，但 {SHEET_SECONDS} 秒内没有显示出表格。可能是网络慢、没有这张表的权限，或 POPO 页面改版；请先在 ego 里打开这张表看看',
+}
 
 
 def video_name(number):
@@ -68,7 +77,10 @@ function sheetPoint(url) {{
   const target = new URL(url);
   const current = new URL(location.href);
   if (current.origin !== target.origin || current.pathname !== target.pathname) return null;
-  const grids = document.querySelectorAll('[role=grid],canvas');
+  const grids = [...document.querySelectorAll('[role=grid],canvas,iframe')].filter(grid => {{
+    if (grid.tagName !== 'IFRAME') return true;
+    try {{ return new URL(grid.src).origin === {json.dumps(SHEET_FRAME)}; }} catch {{ return false; }}
+  }});
   let best = null;
   for (const grid of grids) {{
     const rect = grid.getBoundingClientRect();
@@ -79,16 +91,36 @@ function sheetPoint(url) {{
       const x = Math.floor(left+w*dx), y = Math.floor(top+h*dy);
       const hit = document.elementFromPoint(x,y);
       if (!hit || !grid.contains(hit) || hit.closest('button,a,input,textarea,[role=dialog],[contenteditable=true]')) continue;
-      best = {{ x, y, area:w*h }};
+      best = {{ x, y, area:w*h, frame:grid.tagName === 'IFRAME' }};
       break;
     }}
   }}
   return best;
 }}
-await page.waitForFunction(sheetPoint, expected, {{timeout:15000}});
-await page.snapshot();
-const point = await page.evaluate(sheetPoint, expected);
-if (!point) throw Error("worksheet unavailable");
+// The frame appears before its worksheet does, and keys pressed in between are lost. The page cannot look inside the
+// frame, but a snapshot can: wait until the grid is in it and nothing changes between two looks.
+async function drawn(found) {{
+  const text = await page.snapshot();
+  if (!found.frame) return text;
+  const line = text.split('\\n').find(l => /\\biframe @\\d+/.test(l) && l.includes({json.dumps(SHEET_FRAME)}));
+  if (!line) return null;
+  const inside = await page.snapshot({{ scope: "subtree", root: line.match(/@\\d+/)[0] }});
+  return /^\\s*canvas\\b/m.test(inside) ? inside : null;
+}}
+let point = null, before = null;
+const deadline = Date.now() + {SHEET_SECONDS * 1000};
+while (true) {{
+  const found = await page.evaluate(sheetPoint, expected);
+  const now = found && await drawn(found);
+  if (now && (!found.frame || now === before)) {{ point = found; break; }}
+  before = now;
+  if (Date.now() > deadline) break;
+  await new Promise(resolve => setTimeout(resolve, 1000));
+}}
+if (!point) {{
+  const here = new URL(await page.evaluate(() => location.href)), there = new URL(expected);
+  throw Error(here.origin === there.origin && here.pathname === there.pathname ? "TA_NO_SHEET" : "TA_LEFT_SHEET");
+}}
 await page.mouse.click(point.x, point.y, {{ label: "focus the worksheet grid" }});
 await page.keyboard.press("Control+Home");
 {arrows}
@@ -236,7 +268,9 @@ def ego_drop(ego, url, folder, round_file):
         except (OSError, subprocess.TimeoutExpired) as error:
             raise Unavailable('ego lite 未能启动或响应，请确认表中是否已有附件') from error
         if run.returncode:
-            raise Unavailable('ego lite 未能操作这张表，请检查登录和表格页面')
+            said = f'{run.stdout}{run.stderr}'
+            raise Unavailable(next((text for word, text in REASONS.items() if word in said),
+                                   'ego lite 操作这张表时中途出错，请在 ego 里打开这张表看看'))
 
     def drop(item, fresh):
         nonlocal started
