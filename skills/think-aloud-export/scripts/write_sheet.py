@@ -28,7 +28,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from read_table import popo  # noqa: E402
 
-BATCH = 900  # sheet.batchSetCells takes at most 1000 cells per call.
+BATCH = 200  # sheet.batchSetCells refuses more than 200 cells per call.
 
 
 def table(doc, command, payload):
