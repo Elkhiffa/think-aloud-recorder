@@ -12,7 +12,7 @@ A think-aloud recorder for game UX research on Windows: record gameplay with you
 
 </div>
 
-**0.13.0 internal trial.** Extract to a new folder. The public download link points to the public release.
+**0.13.1 internal trial.** Extract to a new folder. The public download link points to the public release.
 
 ## What it does
 
